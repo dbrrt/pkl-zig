@@ -1,0 +1,33 @@
+{
+  "originHash" : "3933e11df5df13a2fe05b559a16613634187d311bc51d99c201b4ddbf64453f9",
+  "pins" : [
+    {
+      "identity" : "pkl-swift",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/apple/pkl-swift",
+      "state" : {
+        "revision" : "1a94867f5310ad4dd6b0613d81fb11e078b0228d",
+        "version" : "0.9.0"
+      }
+    },
+    {
+      "identity" : "semanticversion",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/SwiftPackageIndex/SemanticVersion",
+      "state" : {
+        "revision" : "c2b5dffeeb4c7a3a212764e5b0043c48e7de4cc7",
+        "version" : "0.5.4"
+      }
+    },
+    {
+      "identity" : "swift-system",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/apple/swift-system",
+      "state" : {
+        "revision" : "97add3185a407c9c2a8b5a09578c49bda2706dba",
+        "version" : "1.9.1"
+      }
+    }
+  ],
+  "version" : 3
+}

@@ -8,7 +8,9 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const binary = @import("binary.zig");
 const msgpack = @import("msgpack.zig");
+const readers = @import("readers.zig");
 const source = @import("source.zig");
+const typed = @import("typed.zig");
 const value = @import("value.zig");
 
 pub const ModuleSource = source.ModuleSource;
@@ -31,32 +33,35 @@ pub const Property = struct {
     value: []const u8,
 };
 
-pub const PathElement = struct {
-    name: []const u8,
-    is_directory: bool,
+pub const PathElement = readers.PathElement;
+pub const ResourceReader = readers.ResourceReader;
+pub const ModuleReader = readers.ModuleReader;
+
+/// A program that Pkl starts to serve `scheme`. See `serveExternal`.
+pub const ExternalReader = struct {
+    scheme: []const u8,
+    /// A path, or a name looked up on `PATH`.
+    executable: []const u8,
+    arguments: []const []const u8 = &.{},
 };
 
-pub const ResourceReader = struct {
-    scheme: []const u8,
-    has_hierarchical_uris: bool,
-    is_globbable: bool,
-    context: ?*anyopaque = null,
-    /// Return resource bytes allocated with `gpa`. The evaluator frees them.
-    read: *const fn (context: ?*anyopaque, uri: []const u8, gpa: Allocator) anyerror![]u8,
-    /// Return elements allocated with `gpa`, including each `name`. The evaluator frees them.
-    list: ?*const fn (context: ?*anyopaque, uri: []const u8, gpa: Allocator) anyerror![]PathElement = null,
+pub const Proxy = struct {
+    /// Must start with `http://`.
+    address: []const u8,
+    /// Hosts, IP addresses or CIDR ranges that are reached directly.
+    no_proxy: []const []const u8 = &.{},
 };
 
-pub const ModuleReader = struct {
-    scheme: []const u8,
-    has_hierarchical_uris: bool,
-    is_globbable: bool,
-    is_local: bool,
-    context: ?*anyopaque = null,
-    /// Return module source allocated with `gpa`. The evaluator frees it.
-    read: *const fn (context: ?*anyopaque, uri: []const u8, gpa: Allocator) anyerror![]u8,
-    list: ?*const fn (context: ?*anyopaque, uri: []const u8, gpa: Allocator) anyerror![]PathElement = null,
+pub const Http = struct {
+    /// PEM certificates to trust instead of the ones built into Pkl.
+    ca_certificates: ?[]const u8 = null,
+    /// `null` uses the proxy settings of the operating system.
+    proxy: ?Proxy = null,
+    /// URL prefixes (`name`) and what replaces them (`value`). Both end with `/`.
+    rewrites: []const Property = &.{},
 };
+
+pub const TraceMode = enum { compact, pretty };
 
 pub const Logger = struct {
     context: ?*anyopaque = null,
@@ -89,16 +94,29 @@ pub const Options = struct {
     /// `null` exposes the host environment. An empty slice exposes none.
     env: ?[]const Property = null,
     module_paths: []const []const u8 = &.{},
+    /// Limit for one evaluation. An evaluator that hits it returns
+    /// `error.Evaluation` once and `error.Closed` from then on.
     timeout_seconds: ?i64 = null,
     root_dir: ?[]const u8 = null,
+    /// Where packages are cached. `null` does not cache them.
     cache_dir: ?[]const u8 = null,
     module_readers: []const ModuleReader = &.{},
     resource_readers: []const ResourceReader = &.{},
+    /// Programs that serve a scheme for `import`, and for `read`.
+    external_module_readers: []const ExternalReader = &.{},
+    external_resource_readers: []const ExternalReader = &.{},
+    http: ?Http = null,
     logger: Logger = .{},
+    /// How `trace()` prints values. `null` is Pkl's default, `compact`.
+    trace_mode: ?TraceMode = null,
     output_format: ?[]const u8 = null,
     /// Executable used to spawn `pkl server`. `null` uses `PKL_EXECUTABLE` or `pkl`.
     command: ?[]const u8 = null,
-    /// Inherit the child process stderr. Also enabled when `PKL_DEBUG` is non-empty.
+    /// Receives the message when opening fails, since there is no evaluator to
+    /// ask for a `diagnostic` yet. Appended with the allocator passed to `open`.
+    open_diagnostic: ?*std.ArrayList(u8) = null,
+    /// Inherit the child process stderr. Also enabled when `PKL_DEBUG` is set to
+    /// anything but `0`. pkl then may log each message, including the values in `env`.
     debug: bool = false,
 };
 
@@ -114,6 +132,8 @@ pub const Decoded = struct {
     }
 };
 
+pub const OutputFiles = typed.Entries([]u8, []u8);
+
 pub const Evaluator = struct {
     impl: *Impl,
     id: i64,
@@ -123,6 +143,7 @@ pub const Evaluator = struct {
     pub fn open(gpa: Allocator, io: Io, environ: std.process.Environ, options: Options) Error!Evaluator {
         var manager = try Manager.open(gpa, io, environ, options);
         errdefer manager.deinit();
+        errdefer manager.impl.?.reportOpen(options);
         var ev = try manager.create(options, null);
         ev.owns_manager = true;
         manager.impl = null;
@@ -139,6 +160,7 @@ pub const Evaluator = struct {
         var manager = try Manager.open(gpa, io, environ, options);
         errdefer manager.deinit();
         const impl = manager.impl.?;
+        errdefer impl.reportOpen(options);
         var loaded = try loadProject(impl, gpa, io, project_dir, options);
         defer loaded.deinit();
         var merged = options;
@@ -191,6 +213,39 @@ pub const Evaluator = struct {
         return self.impl.gpa.dupe(u8, text) catch return error.OutOfMemory;
     }
 
+    /// The bytes of `output.bytes`, allocated with the evaluator's allocator.
+    pub fn evaluateOutputBytes(self: *Evaluator, module: ModuleSource) Error![]u8 {
+        var decoded = try self.evaluateExpression(module, "output.bytes");
+        defer decoded.deinit();
+        if (decoded.value != .bytes) {
+            self.impl.setDiag("output.bytes was not Bytes");
+            return error.Binding;
+        }
+        return self.impl.gpa.dupe(u8, decoded.value.bytes) catch return error.OutOfMemory;
+    }
+
+    /// `output.value`, which a module can set to something other than itself.
+    pub fn evaluateOutputValue(self: *Evaluator, module: ModuleSource) Error!Decoded {
+        return self.evaluateExpression(module, "output.value");
+    }
+
+    /// The name and content of each file in `output.files`. Empty when the
+    /// module declares none. Free it with `deinit` and the evaluator's allocator.
+    pub fn evaluateOutputFiles(self: *Evaluator, module: ModuleSource) Error!OutputFiles {
+        var decoded = try self.evaluateExpression(
+            module,
+            "output.files?.toMap()?.mapValues((_, file) -> file.bytes) ?? Map()",
+        );
+        defer decoded.deinit();
+        return typed.decode(OutputFiles, self.impl.gpa, decoded.value) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {
+                self.impl.setDiag("output.files was not a map of files");
+                return error.Binding;
+            },
+        };
+    }
+
     pub fn evaluateOutputJson(self: *Evaluator, module: ModuleSource) Error!std.json.Parsed(std.json.Value) {
         var decoded = try self.evaluateExpression(module, "new JsonRenderer {}.renderDocument(output.value)");
         defer decoded.deinit();
@@ -240,8 +295,8 @@ pub const Manager = struct {
             return err;
         };
         impl.spawn(debugEnabled(gpa, environ, options)) catch |err| {
-            gpa.free(impl.command);
-            gpa.destroy(impl);
+            impl.reportOpen(options);
+            impl.destroy();
             return err;
         };
         return .{ .impl = impl };
@@ -296,6 +351,10 @@ const Settings = struct {
     root_dir: ?[]const u8 = null,
     cache_dir: ?[]const u8 = null,
     no_cache: bool = false,
+    http: ?Http = null,
+    trace_mode: ?TraceMode = null,
+    external_module_readers: []const ExternalReader = &.{},
+    external_resource_readers: []const ExternalReader = &.{},
 };
 
 const Loaded = struct {
@@ -335,6 +394,11 @@ pub const Impl = struct {
         self.diagnostic.deinit(self.gpa);
         if (self.command.len > 0) self.gpa.free(self.command);
         self.gpa.destroy(self);
+    }
+
+    fn reportOpen(self: *Impl, options: Options) void {
+        const out = options.open_diagnostic orelse return;
+        out.appendSlice(self.gpa, self.diagnostic.items) catch {};
     }
 
     fn shutdown(self: *Impl) void {
@@ -389,9 +453,9 @@ pub const Impl = struct {
 
     fn evaluate(self: *Impl, id: i64, module: ModuleSource, expr: ?[]const u8) Error![]u8 {
         if (self.closed) return error.Closed;
-        if (self.evaluators.get(id) == null) {
-            self.setDiag("unknown or closed evaluator");
-            return error.Binding;
+        if (!self.evaluators.contains(id)) {
+            self.setDiag("the evaluator is closed, or an earlier evaluation timed out");
+            return error.Closed;
         }
         const request_id = self.nextId();
         const bytes = try self.evaluateMessage(request_id, id, module, expr);
@@ -404,6 +468,8 @@ pub const Impl = struct {
         };
         if (errorText(payload)) |text| {
             self.setDiag(text);
+            // pkl drops the evaluator on a timeout and never answers it again.
+            if (std.mem.startsWith(u8, text, "Evaluation timed out")) self.closeEvaluator(id);
             return error.Evaluation;
         }
         const result = payload.get("result") orelse {
@@ -442,10 +508,8 @@ pub const Impl = struct {
     }
 
     fn closeEvaluator(self: *Impl, id: i64) void {
-        if (self.evaluators.get(id)) |hooks| {
-            _ = self.evaluators.remove(id);
-            self.freeHooks(hooks);
-        }
+        const removed = self.evaluators.fetchRemove(id) orelse return;
+        self.freeHooks(removed.value);
         const bytes = self.closeMessage(id) catch return;
         defer self.gpa.free(bytes);
         self.writeAll(bytes) catch {};
@@ -461,7 +525,7 @@ pub const Impl = struct {
                 return error.Binding;
             };
             if (code == expect) return msg;
-            self.dispatch(&msg) catch |err| {
+            self.dispatch(msg) catch |err| {
                 msg.deinit(self.gpa);
                 return err;
             };
@@ -469,20 +533,20 @@ pub const Impl = struct {
         }
     }
 
-    fn dispatch(self: *Impl, msg: *msgpack.Value) Error!void {
-        const code = messageCode(msg.*) orelse return;
-        switch (code) {
-            0x25 => self.onLog(msg.*),
-            0x26 => try self.onReadResource(msg.*),
-            0x28 => try self.onReadModule(msg.*),
-            0x2a => try self.onList(msg.*, false),
-            0x2c => try self.onList(msg.*, true),
-            else => {},
-        }
+    fn dispatch(self: *Impl, msg: msgpack.Value) Error!void {
+        const code, const payload = readers.unpack(msg) orelse return;
+        if (code == 0x25) return self.onLog(payload);
+        const id = fieldInt(payload, "evaluatorId") orelse return;
+        const hooks = self.hooksFor(id) orelse return;
+        const response = try readers.answer(self.gpa, .{
+            .modules = hooks.module_readers,
+            .resources = hooks.resource_readers,
+        }, code, payload) orelse return;
+        defer self.gpa.free(response);
+        return self.writeAll(response);
     }
 
-    fn onLog(self: *Impl, msg: msgpack.Value) void {
-        const payload = messageBody(msg) orelse return;
+    fn onLog(self: *Impl, payload: msgpack.Value) void {
         const id = fieldInt(payload, "evaluatorId") orelse return;
         const hooks = self.hooksFor(id) orelse return;
         const level = fieldInt(payload, "level") orelse 1;
@@ -493,154 +557,6 @@ pub const Impl = struct {
         } else {
             hooks.logger.warn(hooks.logger.context, message, frame);
         }
-    }
-
-    fn onReadResource(self: *Impl, msg: msgpack.Value) Error!void {
-        const payload = messageBody(msg) orelse return;
-        const request_id = fieldInt(payload, "requestId") orelse return;
-        const evaluator_id = fieldInt(payload, "evaluatorId") orelse return;
-        const uri = fieldString(payload, "uri") orelse "";
-        const reader = self.resourceReader(evaluator_id, uri);
-        if (reader == null) {
-            return self.sendResource(request_id, evaluator_id, null, "no resource reader registered for this scheme");
-        }
-        const bytes = reader.?.read(reader.?.context, uri, self.gpa) catch |err| {
-            const text = std.fmt.allocPrint(self.gpa, "{s}", .{@errorName(err)}) catch return error.OutOfMemory;
-            defer self.gpa.free(text);
-            return self.sendResource(request_id, evaluator_id, null, text);
-        };
-        defer self.gpa.free(bytes);
-        return self.sendResource(request_id, evaluator_id, bytes, null);
-    }
-
-    fn onReadModule(self: *Impl, msg: msgpack.Value) Error!void {
-        const payload = messageBody(msg) orelse return;
-        const request_id = fieldInt(payload, "requestId") orelse return;
-        const evaluator_id = fieldInt(payload, "evaluatorId") orelse return;
-        const uri = fieldString(payload, "uri") orelse "";
-        const reader = self.moduleReader(evaluator_id, uri);
-        if (reader == null) {
-            return self.sendModule(request_id, evaluator_id, null, "no module reader registered for this scheme");
-        }
-        const text = reader.?.read(reader.?.context, uri, self.gpa) catch |err| {
-            const rendered = std.fmt.allocPrint(self.gpa, "{s}", .{@errorName(err)}) catch return error.OutOfMemory;
-            defer self.gpa.free(rendered);
-            return self.sendModule(request_id, evaluator_id, null, rendered);
-        };
-        defer self.gpa.free(text);
-        return self.sendModule(request_id, evaluator_id, text, null);
-    }
-
-    fn onList(self: *Impl, msg: msgpack.Value, modules: bool) Error!void {
-        const payload = messageBody(msg) orelse return;
-        const request_id = fieldInt(payload, "requestId") orelse return;
-        const evaluator_id = fieldInt(payload, "evaluatorId") orelse return;
-        const uri = fieldString(payload, "uri") orelse "";
-        const response_code: i64 = if (modules) 0x2d else 0x2b;
-        if (modules) {
-            const reader = self.moduleReader(evaluator_id, uri);
-            if (reader == null or reader.?.list == null) {
-                return self.sendList(response_code, request_id, evaluator_id, null, "reader does not support listing");
-            }
-            const elements = reader.?.list.?(reader.?.context, uri, self.gpa) catch |err| {
-                const text = std.fmt.allocPrint(self.gpa, "{s}", .{@errorName(err)}) catch return error.OutOfMemory;
-                defer self.gpa.free(text);
-                return self.sendList(response_code, request_id, evaluator_id, null, text);
-            };
-            defer freeElements(self.gpa, elements);
-            return self.sendList(response_code, request_id, evaluator_id, elements, null);
-        }
-        const reader = self.resourceReader(evaluator_id, uri);
-        if (reader == null or reader.?.list == null) {
-            return self.sendList(response_code, request_id, evaluator_id, null, "reader does not support listing");
-        }
-        const elements = reader.?.list.?(reader.?.context, uri, self.gpa) catch |err| {
-            const text = std.fmt.allocPrint(self.gpa, "{s}", .{@errorName(err)}) catch return error.OutOfMemory;
-            defer self.gpa.free(text);
-            return self.sendList(response_code, request_id, evaluator_id, null, text);
-        };
-        defer freeElements(self.gpa, elements);
-        return self.sendList(response_code, request_id, evaluator_id, elements, null);
-    }
-
-    fn sendResource(self: *Impl, request_id: i64, evaluator_id: i64, contents: ?[]const u8, err_text: ?[]const u8) Error!void {
-        var enc = msgpack.Encoder.init(self.gpa);
-        defer enc.deinit();
-        var n: usize = 2;
-        if (contents != null) n += 1;
-        if (err_text != null) n += 1;
-        try self.put(&enc, 0x27, n);
-        try enc.string("requestId");
-        try enc.int(request_id);
-        try enc.string("evaluatorId");
-        try enc.int(evaluator_id);
-        if (contents) |bytes| {
-            try enc.string("contents");
-            try enc.binary(bytes);
-        }
-        if (err_text) |text| {
-            try enc.string("error");
-            try enc.string(text);
-        }
-        return self.writeAll(enc.bytes.items);
-    }
-
-    fn sendModule(self: *Impl, request_id: i64, evaluator_id: i64, contents: ?[]const u8, err_text: ?[]const u8) Error!void {
-        var enc = msgpack.Encoder.init(self.gpa);
-        defer enc.deinit();
-        var n: usize = 2;
-        if (contents != null) n += 1;
-        if (err_text != null) n += 1;
-        try self.put(&enc, 0x29, n);
-        try enc.string("requestId");
-        try enc.int(request_id);
-        try enc.string("evaluatorId");
-        try enc.int(evaluator_id);
-        if (contents) |text| {
-            try enc.string("contents");
-            try enc.string(text);
-        }
-        if (err_text) |text| {
-            try enc.string("error");
-            try enc.string(text);
-        }
-        return self.writeAll(enc.bytes.items);
-    }
-
-    fn sendList(
-        self: *Impl,
-        code: i64,
-        request_id: i64,
-        evaluator_id: i64,
-        elements: ?[]const PathElement,
-        err_text: ?[]const u8,
-    ) Error!void {
-        var enc = msgpack.Encoder.init(self.gpa);
-        defer enc.deinit();
-        var n: usize = 2;
-        if (elements != null) n += 1;
-        if (err_text != null) n += 1;
-        try self.put(&enc, code, n);
-        try enc.string("requestId");
-        try enc.int(request_id);
-        try enc.string("evaluatorId");
-        try enc.int(evaluator_id);
-        if (elements) |items| {
-            try enc.string("pathElements");
-            try enc.array(items.len);
-            for (items) |item| {
-                try enc.map(2);
-                try enc.string("name");
-                try enc.string(item.name);
-                try enc.string("isDirectory");
-                try enc.boolean(item.is_directory);
-            }
-        }
-        if (err_text) |text| {
-            try enc.string("error");
-            try enc.string(text);
-        }
-        return self.writeAll(enc.bytes.items);
     }
 
     fn put(self: *Impl, enc: *msgpack.Encoder, code: i64, fields: usize) Error!void {
@@ -667,6 +583,10 @@ pub const Impl = struct {
         if (options.output_format != null) n += 1;
         if (options.module_readers.len > 0) n += 1;
         if (options.resource_readers.len > 0) n += 1;
+        if (options.external_module_readers.len > 0) n += 1;
+        if (options.external_resource_readers.len > 0) n += 1;
+        if (options.http != null) n += 1;
+        if (options.trace_mode != null) n += 1;
         if (project != null) n += 1;
 
         var enc = msgpack.Encoder.init(self.gpa);
@@ -720,30 +640,23 @@ pub const Impl = struct {
         if (options.module_readers.len > 0) {
             try encField(&enc, "clientModuleReaders");
             try encArray(&enc, options.module_readers.len);
-            for (options.module_readers) |reader| {
-                try encMap(&enc, 4);
-                try encStr(&enc, "scheme");
-                try encStr(&enc, reader.scheme);
-                try encStr(&enc, "hasHierarchicalUris");
-                try encBool(&enc, reader.has_hierarchical_uris);
-                try encStr(&enc, "isGlobbable");
-                try encBool(&enc, reader.is_globbable);
-                try encStr(&enc, "isLocal");
-                try encBool(&enc, reader.is_local);
-            }
+            for (options.module_readers) |reader| try readers.encodeModuleReader(&enc, reader);
         }
         if (options.resource_readers.len > 0) {
             try encField(&enc, "clientResourceReaders");
             try encArray(&enc, options.resource_readers.len);
-            for (options.resource_readers) |reader| {
-                try encMap(&enc, 3);
-                try encStr(&enc, "scheme");
-                try encStr(&enc, reader.scheme);
-                try encStr(&enc, "hasHierarchicalUris");
-                try encBool(&enc, reader.has_hierarchical_uris);
-                try encStr(&enc, "isGlobbable");
-                try encBool(&enc, reader.is_globbable);
-            }
+            for (options.resource_readers) |reader| try readers.encodeResourceReader(&enc, reader);
+        }
+        if (options.external_module_readers.len > 0) {
+            try encExternalReaders(&enc, "externalModuleReaders", options.external_module_readers);
+        }
+        if (options.external_resource_readers.len > 0) {
+            try encExternalReaders(&enc, "externalResourceReaders", options.external_resource_readers);
+        }
+        if (options.http) |http| try encHttp(&enc, http);
+        if (options.trace_mode) |mode| {
+            try encField(&enc, "traceMode");
+            try encStr(&enc, @tagName(mode));
         }
         if (project) |proj| {
             try encField(&enc, "project");
@@ -830,24 +743,6 @@ pub const Impl = struct {
     fn hooksFor(self: *Impl, id: i64) ?Hooks {
         if (self.evaluators.get(id)) |hooks| return hooks;
         return self.pending_hooks;
-    }
-
-    fn resourceReader(self: *Impl, id: i64, uri: []const u8) ?ResourceReader {
-        const hooks = self.hooksFor(id) orelse return null;
-        const scheme = schemeOf(uri);
-        for (hooks.resource_readers) |reader| {
-            if (std.mem.eql(u8, reader.scheme, scheme)) return reader;
-        }
-        return null;
-    }
-
-    fn moduleReader(self: *Impl, id: i64, uri: []const u8) ?ModuleReader {
-        const hooks = self.hooksFor(id) orelse return null;
-        const scheme = schemeOf(uri);
-        for (hooks.module_readers) |reader| {
-            if (std.mem.eql(u8, reader.scheme, scheme)) return reader;
-        }
-        return null;
     }
 
     fn nextId(self: *Impl) i64 {
@@ -937,12 +832,13 @@ fn applySettings(options: *Options, settings: Settings) void {
     }
     if (options.timeout_seconds == null) options.timeout_seconds = settings.timeout_seconds;
     if (options.root_dir == null) options.root_dir = settings.root_dir;
+    if (options.http == null) options.http = settings.http;
+    if (options.trace_mode == null) options.trace_mode = settings.trace_mode;
+    if (options.external_module_readers.len == 0) options.external_module_readers = settings.external_module_readers;
+    if (options.external_resource_readers.len == 0) options.external_resource_readers = settings.external_resource_readers;
     if (options.cache_dir == null) {
-        if (settings.no_cache) {
-            options.cache_dir = "";
-        } else {
-            options.cache_dir = settings.cache_dir;
-        }
+        // With no `cacheDir` in the request, pkl does not cache packages.
+        if (!settings.no_cache) options.cache_dir = settings.cache_dir;
     }
 }
 
@@ -969,22 +865,21 @@ fn loadProject(impl: *Impl, gpa: Allocator, io: Io, project_dir: []const u8, opt
     var temp = Evaluator{ .impl = impl, .id = id, .owns_manager = false };
     defer temp.close();
 
-    var decoded = temp.evaluateModule(.{ .uri = uri }) catch |err| switch (err) {
-        error.Evaluation => {
-            impl.diagnostic.clearRetainingCapacity();
-            return loaded;
-        },
-        else => return err,
-    };
-    loaded.decoded = decoded;
+    loaded.decoded = try temp.evaluateModule(.{ .uri = uri });
     const alloc = loaded.decoded.?.arena.allocator();
     loaded.project = readProject(alloc, loaded.decoded.?.value, uri) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => .{ .project_file_uri = uri },
+        else => {
+            impl.setDiag("cannot read the dependencies of PklProject");
+            return err;
+        },
     };
-    loaded.settings = readSettings(alloc, loaded.decoded.?.value) catch |err| switch (err) {
+    loaded.settings = readSettings(alloc, loaded.decoded.?.value, directory) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => .{},
+        else => {
+            impl.setDiag("cannot read the evaluatorSettings of PklProject");
+            return err;
+        },
     };
     return loaded;
 }
@@ -1059,7 +954,7 @@ fn checksum(object: value.Object) ?[]const u8 {
     return sha.text();
 }
 
-fn readSettings(alloc: Allocator, root: value.Value) Error!Settings {
+fn readSettings(alloc: Allocator, root: value.Value, directory: []const u8) Error!Settings {
     const object = switch (root) {
         .object => |object| object,
         else => return .{},
@@ -1081,25 +976,78 @@ fn readSettings(alloc: Allocator, root: value.Value) Error!Settings {
         if (field != .null) out.allowed_resources = try stringsFromList(alloc, field);
     }
     if (settings.get("modulePath")) |field| {
-        if (field != .null) out.module_paths = try stringsFromList(alloc, field);
+        if (field != .null) {
+            const paths = try stringsFromList(alloc, field);
+            for (paths) |*path| path.* = try projectPath(alloc, directory, path.*);
+            out.module_paths = paths;
+        }
     }
     if (settings.get("timeout")) |field| {
         if (field == .duration) out.timeout_seconds = durationSeconds(field.duration);
     }
     if (settings.get("moduleCacheDir")) |field| {
         if (field.text()) |text| {
-            if (text.len > 0) out.cache_dir = text;
+            if (text.len > 0) out.cache_dir = try projectPath(alloc, directory, text);
         }
     }
     if (settings.get("rootDir")) |field| {
         if (field.text()) |text| {
-            if (text.len > 0) out.root_dir = text;
+            if (text.len > 0) out.root_dir = try projectPath(alloc, directory, text);
         }
+    }
+    if (settings.get("traceMode")) |field| {
+        if (field.text()) |text| out.trace_mode = std.meta.stringToEnum(TraceMode, text);
+    }
+    if (settings.get("http")) |field| {
+        if (field != .null) out.http = try readHttp(alloc, field);
+    }
+    if (settings.get("externalModuleReaders")) |field| {
+        if (field != .null) out.external_module_readers = try readExternalReaders(alloc, field);
+    }
+    if (settings.get("externalResourceReaders")) |field| {
+        if (field != .null) out.external_resource_readers = try readExternalReaders(alloc, field);
     }
     if (settings.get("noCache")) |field| {
         if (field == .boolean) out.no_cache = field.boolean;
     }
     return out;
+}
+
+fn readHttp(alloc: Allocator, decoded: value.Value) Error!Http {
+    if (decoded != .object) return error.Binding;
+    var out = Http{};
+    if (decoded.get("rewrites")) |field| {
+        if (field != .null) out.rewrites = try propertiesFromMap(alloc, field);
+    }
+    if (decoded.get("proxy")) |proxy| {
+        const address = proxy.get("address") orelse .null;
+        // Pkl 0.31 cannot receive a proxy that has no address.
+        if (address.text()) |text| out.proxy = .{
+            .address = text,
+            .no_proxy = if (proxy.get("noProxy")) |field| try stringsFromList(alloc, field) else &.{},
+        };
+    }
+    return out;
+}
+
+fn readExternalReaders(alloc: Allocator, decoded: value.Value) Error![]const ExternalReader {
+    if (decoded != .map) return error.Binding;
+    const out = alloc.alloc(ExternalReader, decoded.map.len) catch return error.OutOfMemory;
+    for (decoded.map, out) |entry, *slot| {
+        const executable = entry.value.get("executable") orelse return error.Binding;
+        const arguments = entry.value.get("arguments") orelse .null;
+        slot.* = .{
+            .scheme = entry.key.text() orelse return error.Binding,
+            .executable = executable.text() orelse return error.Binding,
+            .arguments = if (arguments == .null) &.{} else try stringsFromList(alloc, arguments),
+        };
+    }
+    return out;
+}
+
+/// Paths in a `PklProject` are relative to the project, not to this process.
+fn projectPath(alloc: Allocator, directory: []const u8, path: []const u8) Error![]const u8 {
+    return std.fs.path.resolve(alloc, &.{ directory, path }) catch return error.OutOfMemory;
 }
 
 fn propertiesFromMap(alloc: Allocator, decoded: value.Value) Error![]Property {
@@ -1117,7 +1065,7 @@ fn propertiesFromMap(alloc: Allocator, decoded: value.Value) Error![]Property {
     return out;
 }
 
-fn stringsFromList(alloc: Allocator, decoded: value.Value) Error![]const []const u8 {
+fn stringsFromList(alloc: Allocator, decoded: value.Value) Error![][]const u8 {
     const items = switch (decoded) {
         .list => |list| list,
         else => return error.Binding,
@@ -1131,6 +1079,43 @@ fn durationSeconds(duration: value.Duration) i64 {
     const seconds = duration.toUnit(.s);
     if (seconds <= 0) return 0;
     return @intFromFloat(@floor(seconds));
+}
+
+fn encExternalReaders(enc: *msgpack.Encoder, name: []const u8, items: []const ExternalReader) Error!void {
+    try encField(enc, name);
+    try encMap(enc, items.len);
+    for (items) |item| {
+        try encStr(enc, item.scheme);
+        try encMap(enc, 2);
+        try encField(enc, "executable");
+        try encStr(enc, item.executable);
+        try encStringArray(enc, "arguments", item.arguments);
+    }
+}
+
+fn encHttp(enc: *msgpack.Encoder, http: Http) Error!void {
+    try encField(enc, "http");
+    try encMap(enc, @as(usize, @intFromBool(http.ca_certificates != null)) +
+        @intFromBool(http.proxy != null) + @intFromBool(http.rewrites.len > 0));
+    if (http.ca_certificates) |pem| {
+        try encField(enc, "caCertificates");
+        enc.binary(pem) catch return error.OutOfMemory;
+    }
+    if (http.proxy) |proxy| {
+        try encField(enc, "proxy");
+        try encMap(enc, 2);
+        try encField(enc, "address");
+        try encStr(enc, proxy.address);
+        try encStringArray(enc, "noProxy", proxy.no_proxy);
+    }
+    if (http.rewrites.len > 0) {
+        try encField(enc, "rewrites");
+        try encMap(enc, http.rewrites.len);
+        for (http.rewrites) |rewrite| {
+            try encStr(enc, rewrite.name);
+            try encStr(enc, rewrite.value);
+        }
+    }
 }
 
 fn encodeProject(enc: *msgpack.Encoder, project: Project) Error!void {
@@ -1150,7 +1135,9 @@ fn encodeDep(enc: *msgpack.Encoder, dep: Dep) Error!void {
     if (dep.package_uri != null) n += 1;
     if (dep.project_file_uri != null) n += 1;
     if (dep.sha256 != null) n += 1;
-    if (dep.dependencies.len > 0) n += 1;
+    // The protocol requires this field for a local project, even when empty.
+    const has_dependencies = dep.kind == .local;
+    if (has_dependencies) n += 1;
     try encMap(enc, n);
     try encStr(enc, "type");
     try encStr(enc, if (dep.kind == .local) "local" else "remote");
@@ -1168,7 +1155,7 @@ fn encodeDep(enc: *msgpack.Encoder, dep: Dep) Error!void {
         try encStr(enc, "sha256");
         try encStr(enc, sum);
     }
-    if (dep.dependencies.len > 0) {
+    if (has_dependencies) {
         try encStr(enc, "dependencies");
         try encMap(enc, dep.dependencies.len);
         for (dep.dependencies) |nested| {
@@ -1179,54 +1166,20 @@ fn encodeDep(enc: *msgpack.Encoder, dep: Dep) Error!void {
 }
 
 fn messageCode(msg: msgpack.Value) ?i64 {
-    const items = switch (msg) {
-        .array => |array| array,
-        else => return null,
-    };
-    if (items.len != 2) return null;
-    return switch (items[0]) {
-        .int => |n| n,
-        else => null,
-    };
+    return (readers.unpack(msg) orelse return null)[0];
 }
 
 fn messageBody(msg: msgpack.Value) ?msgpack.Value {
-    return switch (msg) {
-        .array => |array| if (array.len == 2) array[1] else null,
-        else => null,
-    };
+    return (readers.unpack(msg) orelse return null)[1];
 }
 
-fn fieldInt(payload: msgpack.Value, key: []const u8) ?i64 {
-    const field = payload.get(key) orelse return null;
-    return switch (field) {
-        .int => |n| n,
-        else => null,
-    };
-}
-
-fn fieldString(payload: msgpack.Value, key: []const u8) ?[]const u8 {
-    const field = payload.get(key) orelse return null;
-    return switch (field) {
-        .string => |s| s,
-        else => null,
-    };
-}
+const fieldInt = readers.intField;
+const fieldString = readers.stringField;
 
 fn errorText(payload: msgpack.Value) ?[]const u8 {
     const text = fieldString(payload, "error") orelse return null;
     if (text.len == 0) return null;
     return text;
-}
-
-fn schemeOf(uri: []const u8) []const u8 {
-    const index = std.mem.indexOfScalar(u8, uri, ':') orelse return uri;
-    return uri[0..index];
-}
-
-fn freeElements(gpa: Allocator, elements: []PathElement) void {
-    for (elements) |element| gpa.free(element.name);
-    gpa.free(elements);
 }
 
 fn encField(enc: *msgpack.Encoder, name: []const u8) Error!void {

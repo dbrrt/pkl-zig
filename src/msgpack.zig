@@ -121,9 +121,7 @@ pub fn readHeader(r: *Reader) Error!Header {
 pub fn readCounted(r: *Reader, gpa: Allocator, len: usize) Error![]u8 {
     const buf = try gpa.alloc(u8, len);
     errdefer gpa.free(buf);
-    if (len == 0) return buf;
-    const got = try r.take(len);
-    @memcpy(buf, got);
+    try r.readSliceAll(buf);
     return buf;
 }
 
@@ -185,6 +183,7 @@ pub fn decode(r: *Reader, gpa: Allocator) Error!Value {
             }
             for (entries) |*entry| {
                 entry.key = try decode(r, gpa);
+                errdefer entry.key.deinit(gpa);
                 entry.value = try decode(r, gpa);
                 filled += 1;
             }
@@ -290,16 +289,15 @@ pub const Encoder = struct {
     }
 
     pub fn array(self: *Encoder, len: usize) Allocator.Error!void {
-        try self.prefix(0x90, 0xdc, 0xdc, 0xdd, len);
+        try self.prefix(0x90, 0xdc, 0xdd, len);
     }
 
     pub fn map(self: *Encoder, len: usize) Allocator.Error!void {
-        try self.prefix(0x80, 0xde, 0xde, 0xdf, len);
+        try self.prefix(0x80, 0xde, 0xdf, len);
     }
 
-    fn prefix(self: *Encoder, fix: u8, wide16: u8, _: u8, wide32: u8, len: usize) Allocator.Error!void {
-        const fix_max: usize = if (fix == 0xa0) 31 else 15;
-        if (len <= fix_max) {
+    fn prefix(self: *Encoder, fix: u8, wide16: u8, wide32: u8, len: usize) Allocator.Error!void {
+        if (len <= 15) {
             try self.bytes.append(self.gpa, fix | @as(u8, @intCast(len)));
         } else if (len <= 0xffff) {
             try self.bytes.append(self.gpa, wide16);
@@ -347,4 +345,118 @@ test "roundtrip primitives and collections" {
     try std.testing.expectEqualStrings("pkl", items[1].string);
     try std.testing.expect(items[2].get("k").?.boolean);
     try std.testing.expectEqualSlices(u8, &.{ 1, 2, 3 }, items[3].binary);
+}
+
+fn expectRoundtripInt(n: i64, encoded_len: usize) !void {
+    var enc = Encoder.init(std.testing.allocator);
+    defer enc.deinit();
+    try enc.int(n);
+    try std.testing.expectEqual(encoded_len, enc.bytes.items.len);
+    var reader = Reader.fixed(enc.bytes.items);
+    try std.testing.expectEqual(n, (try readHeader(&reader)).int);
+}
+
+test "integers use the shortest encoding on each side of a boundary" {
+    const cases = [_]struct { i64, usize }{
+        .{ 0, 1 },                        .{ 127, 1 },                  .{ 128, 2 },
+        .{ 255, 2 },                      .{ 256, 3 },                  .{ 65535, 3 },
+        .{ 65536, 5 },                    .{ 4294967295, 5 },           .{ 4294967296, 9 },
+        .{ std.math.maxInt(i64), 9 },     .{ -1, 1 },                   .{ -32, 1 },
+        .{ -33, 2 },                      .{ -128, 2 },                 .{ -129, 3 },
+        .{ -32768, 3 },                   .{ -32769, 5 },               .{ std.math.minInt(i32), 5 },
+        .{ std.math.minInt(i32) - 1, 9 }, .{ std.math.minInt(i64), 9 },
+    };
+    for (cases) |case| try expectRoundtripInt(case[0], case[1]);
+}
+
+test "string, binary, array and map lengths roundtrip across header sizes" {
+    const gpa = std.testing.allocator;
+    for ([_]usize{ 0, 15, 16, 31, 32, 255, 256, 65535, 65536 }) |len| {
+        const bytes = try gpa.alloc(u8, len);
+        defer gpa.free(bytes);
+        @memset(bytes, 'x');
+        var enc = Encoder.init(gpa);
+        defer enc.deinit();
+        try enc.array(3);
+        try enc.string(bytes);
+        try enc.binary(bytes);
+        try enc.array(len);
+        for (0..len) |_| try enc.nil();
+        var reader = Reader.fixed(enc.bytes.items);
+        var decoded = try decode(&reader, gpa);
+        defer decoded.deinit(gpa);
+        try std.testing.expectEqualStrings(bytes, decoded.array[0].string);
+        try std.testing.expectEqualSlices(u8, bytes, decoded.array[1].binary);
+        try std.testing.expectEqual(len, decoded.array[2].array.len);
+
+        enc.bytes.clearRetainingCapacity();
+        try enc.map(len);
+        var header = Reader.fixed(enc.bytes.items);
+        try std.testing.expectEqual(len, (try readHeader(&header)).map);
+    }
+}
+
+test "strings longer than the reader's buffer" {
+    const gpa = std.testing.allocator;
+    var enc = Encoder.init(gpa);
+    defer enc.deinit();
+    const long = "0123456789" ** 100;
+    try enc.string(long);
+    var source = Reader.fixed(enc.bytes.items);
+    var buffer: [16]u8 = undefined;
+    var limited = source.limited(.unlimited, &buffer);
+    var decoded = try decode(&limited.interface, gpa);
+    defer decoded.deinit(gpa);
+    try std.testing.expectEqualStrings(long, decoded.string);
+}
+
+test "floats keep their bits" {
+    for ([_]f64{ 0.0, -0.0, 0.1, std.math.inf(f64), -std.math.inf(f64), std.math.nan(f64), std.math.floatMin(f64) }) |n| {
+        var enc = Encoder.init(std.testing.allocator);
+        defer enc.deinit();
+        try enc.float(n);
+        var reader = Reader.fixed(enc.bytes.items);
+        const got = (try readHeader(&reader)).float;
+        try std.testing.expectEqual(@as(u64, @bitCast(n)), @as(u64, @bitCast(got)));
+    }
+    var single = Reader.fixed(&.{ 0xca, 0x3f, 0x00, 0x00, 0x00 });
+    try std.testing.expectEqual(@as(f64, 0.5), (try readHeader(&single)).float);
+}
+
+test "malformed input is an error" {
+    const gpa = std.testing.allocator;
+    const cases = [_]struct { Error, []const u8 }{
+        .{ error.EndOfStream, &.{} },
+        .{ error.EndOfStream, &.{0xcd} },
+        .{ error.EndOfStream, &.{ 0xa3, 'a', 'b' } },
+        .{ error.EndOfStream, &.{ 0x92, 0xa1, 'a' } },
+        .{ error.EndOfStream, &.{ 0x81, 0xa1, 'k' } },
+        .{ error.IntegerOverflow, &.{ 0xcf, 0x80, 0, 0, 0, 0, 0, 0, 0 } },
+        .{ error.UnsupportedMessagePack, &.{0xc1} },
+        .{ error.UnsupportedMessagePack, &.{ 0xd4, 0, 0 } },
+    };
+    for (cases) |case| {
+        var reader = Reader.fixed(case[1]);
+        try std.testing.expectError(case[0], decode(&reader, gpa));
+    }
+}
+
+test "skip lands after a nested value" {
+    var enc = Encoder.init(std.testing.allocator);
+    defer enc.deinit();
+    try enc.map(1);
+    try enc.string("k");
+    try enc.array(2);
+    try enc.binary(&.{ 1, 2 });
+    try enc.float(1);
+    try enc.int(42);
+    var reader = Reader.fixed(enc.bytes.items);
+    try skip(&reader);
+    try std.testing.expectEqual(@as(i64, 42), (try readHeader(&reader)).int);
+}
+
+test "get ignores keys that are not strings" {
+    var entries = [_]Value.Entry{.{ .key = .{ .int = 1 }, .value = .nil }};
+    try std.testing.expectEqual(null, (Value{ .map = &entries }).get("1"));
+    try std.testing.expectEqual(null, (Value{ .int = 1 }).get("1"));
 }

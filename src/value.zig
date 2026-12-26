@@ -230,10 +230,7 @@ pub const Value = union(enum) {
                     gpa.free(out);
                 }
                 for (entries) |entry| {
-                    out[i] = .{
-                        .key = try entry.key.clone(gpa),
-                        .value = try entry.value.clone(gpa),
-                    };
+                    out[i] = try cloneEntry(gpa, entry);
                     i += 1;
                 }
                 break :blk .{ .map = out };
@@ -281,6 +278,12 @@ fn cloneSlice(gpa: Allocator, items: []const Value) Allocator.Error![]Value {
     return out;
 }
 
+fn cloneEntry(gpa: Allocator, entry: Entry) Allocator.Error!Entry {
+    var key = try entry.key.clone(gpa);
+    errdefer key.deinit(gpa);
+    return .{ .key = key, .value = try entry.value.clone(gpa) };
+}
+
 fn cloneRef(gpa: Allocator, ref: NameRef) Allocator.Error!NameRef {
     const name = try gpa.dupe(u8, ref.name);
     errdefer gpa.free(name);
@@ -305,13 +308,10 @@ fn cloneObject(gpa: Allocator, object: Object) Allocator.Error!Object {
     var it = object.properties.iterator();
     while (it.next()) |entry| {
         const key = try gpa.dupe(u8, entry.key_ptr.*);
-        const cloned = try entry.value_ptr.clone(gpa);
-        properties.put(gpa, key, cloned) catch |err| {
-            gpa.free(key);
-            var doomed = cloned;
-            doomed.deinit(gpa);
-            return err;
-        };
+        errdefer gpa.free(key);
+        var cloned = try entry.value_ptr.clone(gpa);
+        errdefer cloned.deinit(gpa);
+        try properties.put(gpa, key, cloned);
     }
 
     const entries = try gpa.alloc(Entry, object.entries.len);
@@ -324,10 +324,7 @@ fn cloneObject(gpa: Allocator, object: Object) Allocator.Error!Object {
         gpa.free(entries);
     }
     for (object.entries) |entry| {
-        const key = try entry.key.clone(gpa);
-        errdefer key.deinit(gpa);
-        const cloned_value = try entry.value.clone(gpa);
-        entries[entry_count] = .{ .key = key, .value = cloned_value };
+        entries[entry_count] = try cloneEntry(gpa, entry);
         entry_count += 1;
     }
 
@@ -364,4 +361,43 @@ test "int sequence iterates inclusive bounds" {
     const values = try seq.toOwnedSlice(std.testing.allocator);
     defer std.testing.allocator.free(values);
     try std.testing.expectEqualSlices(i64, &.{ 1, 3, 5, 7, 9 }, values);
+}
+
+test "int sequence edge cases" {
+    const gpa = std.testing.allocator;
+    const max = std.math.maxInt(i64);
+    const min = std.math.minInt(i64);
+    const cases = [_]struct { IntSeq, []const i64 }{
+        .{ .{ .start = 5, .end = 1, .step = 1 }, &.{} },
+        .{ .{ .start = 5, .end = 1, .step = -2 }, &.{ 5, 3, 1 } },
+        .{ .{ .start = 1, .end = 2, .step = 0 }, &.{} },
+        .{ .{ .start = max - 1, .end = max, .step = 1 }, &.{ max - 1, max } },
+        .{ .{ .start = min + 1, .end = min, .step = -1 }, &.{ min + 1, min } },
+    };
+    for (cases) |case| {
+        const items = try case[0].toOwnedSlice(gpa);
+        defer gpa.free(items);
+        try std.testing.expectEqualSlices(i64, case[1], items);
+    }
+}
+
+test "every unit converts to itself and unknown units fail" {
+    inline for (comptime std.enums.values(DurationUnit)) |unit| {
+        try std.testing.expectEqual(@as(f64, 3), (Duration{ .value = 3, .unit = unit }).toUnit(unit));
+        try std.testing.expectEqual(unit, try parseDurationUnit(@tagName(unit)));
+    }
+    inline for (comptime std.enums.values(DataSizeUnit)) |unit| {
+        try std.testing.expectEqual(@as(f64, 3), (DataSize{ .value = 3, .unit = unit }).toUnit(unit));
+        try std.testing.expectEqual(unit, try parseDataSizeUnit(@tagName(unit)));
+    }
+    try std.testing.expectEqual(@as(f64, 48), (Duration{ .value = 2, .unit = .d }).toUnit(.h));
+    try std.testing.expectEqual(@as(f64, 1.024), (DataSize{ .value = 1, .unit = .kib }).toUnit(.kb));
+    try std.testing.expectError(error.UnknownUnit, parseDurationUnit("fortnight"));
+    try std.testing.expectError(error.UnknownUnit, parseDataSizeUnit(""));
+}
+
+test "accessors return null for the wrong kind" {
+    const n = Value{ .int = 1 };
+    try std.testing.expectEqual(null, n.get("x"));
+    try std.testing.expectEqual(null, n.text());
 }

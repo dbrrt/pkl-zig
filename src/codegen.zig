@@ -3,6 +3,10 @@
 //! A small Pkl program reflects on the target module. The generator prints one
 //! struct per class, plus `fromValue` and `deinit`. `fromValue` copies into the
 //! allocator it is given.
+//!
+//! Type aliases are replaced by what they stand for. Classes of
+//! imported modules are written to the same file. Types with no Zig counterpart
+//! (mixed unions, `Dynamic`, `Regex`) become `pkl.Value`.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -33,23 +37,48 @@ const reflect_template =
     \\
     \\local mod = reflect.Module(target)
     \\
+    \\// Classes of the standard library are not generated.
+    \\function isUser(c) = !c.enclosingDeclaration.uri.startsWith("pkl:")
+    \\function ref(c) = "\(c.enclosingDeclaration.uri)#\(c.name)"
+    \\
     \\function typeDesc(t) =
     \\  let (cn = t.getClass().simpleName)
-    \\    if (cn == "DeclaredType") new Dynamic { kind = "declared"; name = t.referent.reflectee.simpleName; args = t.typeArguments.map((a) -> typeDesc(a)) }
+    \\    if (cn == "DeclaredType" && t.referent.getClass().simpleName == "TypeAlias") typeDesc(t.referent.referent)
+    \\    else if (cn == "DeclaredType") new Dynamic { kind = "declared"; name = t.referent.name; classRef = if (isUser(t.referent)) ref(t.referent) else null; args = t.typeArguments.map((a) -> typeDesc(a)) }
     \\    else if (cn == "NullableType") new Dynamic { kind = "nullable"; of = typeDesc(t.member) }
     \\    else if (cn == "UnionType") new Dynamic { kind = "union"; members = t.members.map((a) -> typeDesc(a)) }
     \\    else if (cn == "StringLiteralType") new Dynamic { kind = "stringLiteral"; value = t.value }
-    \\    else if (cn == "NothingType") new Dynamic { kind = "nothing" }
-    \\    else if (cn == "UnknownType") new Dynamic { kind = "unknown" }
-    \\    else if (cn == "ModuleType") new Dynamic { kind = "module" }
-    \\    else new Dynamic { kind = "other"; raw = cn }
+    \\    else new Dynamic { kind = "unknown" }
+    \\
+    \\// The user classes that `typeDesc` names in declared, nullable and argument
+    \\// positions. Unions become `pkl.Value`, so their members are not needed.
+    \\function classesOf(t): List =
+    \\  let (cn = t.getClass().simpleName)
+    \\    if (cn == "DeclaredType" && t.referent.getClass().simpleName == "TypeAlias") classesOf(t.referent.referent)
+    \\    else if (cn == "DeclaredType") (if (isUser(t.referent)) List(t.referent) else List()) + t.typeArguments.toList().flatMap((a) -> classesOf(a))
+    \\    else if (cn == "NullableType") classesOf(t.member)
+    \\    else List()
+    \\
+    \\function props(c) = c.allProperties.values.filter((p) -> !p.modifiers.contains("hidden") && !p.modifiers.contains("local"))
+    \\
+    \\function reach(pending: List, seen: Map): Map =
+    \\  if (pending.isEmpty) seen
+    \\  else if (seen.containsKey(ref(pending.first))) reach(pending.drop(1), seen)
+    \\  else reach(pending.drop(1) + props(pending.first).toList().flatMap((p) -> classesOf(p.type)), seen.put(ref(pending.first), pending.first))
     \\
     \\function propDesc(p) = new Dynamic { name = p.name; doc = p.docComment; type = typeDesc(p.type) }
-    \\function classDesc(c) = new Dynamic { name = c.name; doc = c.docComment; properties = c.properties.values.map((p) -> propDesc(p)) }
+    \\function classDesc(c) = new Dynamic {
+    \\  ref = module.ref(c)
+    \\  isLocal = c.enclosingDeclaration.uri == mod.uri
+    \\  moduleName = c.enclosingDeclaration.name
+    \\  name = c.name
+    \\  isModule = c.reflectee == c.enclosingDeclaration.moduleClass.reflectee
+    \\  doc = if (isModule) c.enclosingDeclaration.docComment ?? c.docComment else c.docComment
+    \\  properties = props(c).map((p) -> propDesc(p))
+    \\}
     \\
     \\schema = new Dynamic {
-    \\  moduleClass = classDesc(mod.moduleClass)
-    \\  classes = mod.classes.values.map((c) -> classDesc(c))
+    \\  classes = reach(List(mod.moduleClass) + mod.classes.values.toList(), Map()).values.map((c) -> classDesc(c))
     \\}
 ;
 
@@ -114,265 +143,290 @@ fn syntheticUri(gpa: Allocator, target: []const u8) ![]u8 {
     return std.fmt.allocPrint(gpa, "{s}__pkl_gen__.pkl", .{target[0 .. slash + 1]});
 }
 
-fn render(gpa: Allocator, schema: value.Value, module_name: []const u8, import_name: []const u8) ![]u8 {
-    const root = try asObject(schema);
-    const module_class = try asObject(try required(root, "moduleClass"));
-    const class_items = listOrEmpty(root.get("classes"));
+/// One struct of the generated file.
+const Class = struct {
+    /// Module URI and class name, which types refer to it by.
+    ref: []const u8,
+    name: []const u8,
+    object: value.Object,
+};
 
-    var type_name = try gpa.dupe(u8, module_name);
-    defer gpa.free(type_name);
-    for (class_items) |item| {
-        const class = try asObject(item);
-        const name = (try required(class, "name")).text() orelse return error.InvalidSchema;
-        if (std.mem.eql(u8, name, type_name)) {
-            const renamed = try std.fmt.allocPrint(gpa, "{s}Module", .{module_name});
-            gpa.free(type_name);
-            type_name = renamed;
-            break;
-        }
+const Classes = struct {
+    items: []Class,
+
+    fn find(self: Classes, ref: []const u8) ?Class {
+        for (self.items) |class| if (eql(class.ref, ref)) return class;
+        return null;
     }
+
+    fn hasName(self: Classes, name: []const u8) bool {
+        for (self.items) |class| if (eql(class.name, name)) return true;
+        return false;
+    }
+};
+
+fn render(gpa: Allocator, schema: value.Value, module_name: []const u8, import_name: []const u8) ![]u8 {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const classes = try nameClasses(arena.allocator(), listOrEmpty((try asObject(schema)).get("classes")), module_name);
 
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(gpa);
     try out.appendSlice(gpa, "// Code generated by pkl-gen-zig. DO NOT EDIT.\n\nconst std = @import(\"std\");\nconst pkl = @import(\"");
     try out.appendSlice(gpa, import_name);
-    try out.appendSlice(gpa, "\");\n\n");
-    try writeClass(gpa, &out, type_name, module_class);
-    for (class_items) |item| {
-        const class = try asObject(item);
-        const name = (try required(class, "name")).text() orelse return error.InvalidSchema;
-        if (std.mem.eql(u8, name, type_name)) continue;
+    try out.appendSlice(gpa, "\");\n");
+    for (classes.items) |class| {
         try out.append(gpa, '\n');
-        try writeClass(gpa, &out, name, class);
+        try writeClass(gpa, &out, class, classes);
     }
     return out.toOwnedSlice(gpa);
 }
 
-fn writeClass(gpa: Allocator, out: *std.ArrayList(u8), name: []const u8, class: value.Object) !void {
-    if (optionalString(class.get("doc"))) |doc| try writeDoc(gpa, out, doc, "");
-    try out.appendSlice(gpa, "pub const ");
-    try writeIdent(gpa, out, name);
-    try out.appendSlice(gpa, " = struct {\n");
-
-    const props = listOrEmpty(class.get("properties"));
-    for (props) |prop| {
-        const object = try asObject(prop);
-        const prop_name = (try required(object, "name")).text() orelse return error.InvalidSchema;
-        const prop_type = try required(object, "type");
-        if (try stringLiteralUnion(gpa, prop_type)) |members| {
-            defer gpa.free(members);
-            const enum_name = try pascal(gpa, prop_name);
-            defer gpa.free(enum_name);
-            try out.appendSlice(gpa, "    pub const ");
-            try writeIdent(gpa, out, enum_name);
-            try out.appendSlice(gpa, " = enum { ");
-            for (members, 0..) |member, i| {
-                if (i != 0) try out.appendSlice(gpa, ", ");
-                try writeIdent(gpa, out, member);
-            }
-            try out.appendSlice(gpa, " };\n");
+/// Classes of the module keep their name. The module itself, then classes of
+/// other modules, get what is left. The module comes first in `items`.
+fn nameClasses(arena: Allocator, items: []const value.Value, module_name: []const u8) !Classes {
+    const classes = Classes{ .items = try arena.alloc(Class, items.len) };
+    for (items, classes.items) |item, *class| {
+        const object = try asObject(item);
+        class.* = .{ .ref = try textOf(object, "ref"), .name = "", .object = object };
+    }
+    for (classes.items) |*class| {
+        if (isTrue(class.object.get("isLocal")) and !isTrue(class.object.get("isModule"))) {
+            class.name = try textOf(class.object, "name");
         }
     }
+    for (classes.items) |*class| {
+        if (class.name.len != 0) continue;
+        const is_module = isTrue(class.object.get("isModule"));
+        const home = try pascal(arena, try textOf(class.object, "moduleName"));
+        var name: []const u8 = if (isTrue(class.object.get("isLocal")))
+            module_name
+        else if (is_module) home else try textOf(class.object, "name");
+        if (classes.hasName(name)) {
+            name = if (is_module)
+                try std.fmt.allocPrint(arena, "{s}Module", .{name})
+            else
+                try std.fmt.allocPrint(arena, "{s}{s}", .{ home, name });
+        }
+        const base = name;
+        var n: usize = 2;
+        while (classes.hasName(name)) : (n += 1) name = try std.fmt.allocPrint(arena, "{s}{d}", .{ base, n });
+        class.name = name;
+    }
+    return classes;
+}
 
-    for (props) |prop| {
+/// Whether a struct for `type_value` would hold a `target` inside itself, not
+/// behind a slice. Such a field has to be a pointer.
+fn holds(type_value: value.Value, target: []const u8, classes: Classes, depth: usize) !bool {
+    const kind = try kindOf(type_value);
+    if (eql(kind, "nullable")) return holds(try required(try asObject(type_value), "of"), target, classes, depth);
+    if (!eql(kind, "declared")) return false;
+    const info = try inspectDeclared(type_value);
+    if (info.kind == .pair) {
+        return try holds(info.args[0], target, classes, depth) or try holds(info.args[1], target, classes, depth);
+    }
+    const ref = info.class orelse return false;
+    if (eql(ref, target)) return true;
+    // A path without repeats visits each class at most once.
+    if (depth == 0) return false;
+    const class = classes.find(ref) orelse return false;
+    for (listOrEmpty(class.object.get("properties"))) |prop| {
+        if (try holds(try required(try asObject(prop), "type"), target, classes, depth - 1)) return true;
+    }
+    return false;
+}
+
+fn textOf(object: value.Object, name: []const u8) ![]const u8 {
+    return (try required(object, name)).text() orelse error.InvalidSchema;
+}
+
+fn isTrue(decoded: ?value.Value) bool {
+    const found = decoded orelse return false;
+    return found == .boolean and found.boolean;
+}
+
+/// The string-literal unions of one class, in the order `writeType` meets them.
+const Enums = struct {
+    names: std.ArrayList([]u8) = .empty,
+    cursor: usize = 0,
+
+    fn deinit(self: *Enums, gpa: Allocator) void {
+        for (self.names.items) |name| gpa.free(name);
+        self.names.deinit(gpa);
+    }
+
+    fn contains(self: Enums, name: []const u8) bool {
+        for (self.names.items) |used| if (eql(used, name)) return true;
+        return false;
+    }
+};
+
+fn writeClass(gpa: Allocator, out: *std.ArrayList(u8), self: Class, classes: Classes) !void {
+    const class = self.object;
+    if (optionalString(class.get("doc"))) |doc| try writeDoc(gpa, out, doc, "");
+    try out.appendSlice(gpa, "pub const ");
+    try writeIdent(gpa, out, self.name);
+    try out.appendSlice(gpa, " = struct {\n");
+
+    const scope = Scope{ .props = listOrEmpty(class.get("properties")), .classes = classes, .self = self };
+    var enums: Enums = .{};
+    defer enums.deinit(gpa);
+    for (scope.props) |prop| {
         const object = try asObject(prop);
         const prop_name = (try required(object, "name")).text() orelse return error.InvalidSchema;
-        const prop_type = try required(object, "type");
+        try writeEnums(gpa, out, try required(object, "type"), prop_name, scope, &enums);
+    }
+
+    for (scope.props) |prop| {
+        const object = try asObject(prop);
+        const prop_name = (try required(object, "name")).text() orelse return error.InvalidSchema;
         if (optionalString(object.get("doc"))) |doc| try writeDoc(gpa, out, doc, "    ");
         try out.appendSlice(gpa, "    ");
         try writeIdent(gpa, out, prop_name);
         try out.appendSlice(gpa, ": ");
-        try writeType(gpa, out, prop_type, prop_name);
+        try writeType(gpa, out, try required(object, "type"), &enums, scope);
         try out.appendSlice(gpa, ",\n");
     }
 
-    try out.appendSlice(gpa, "\n    pub fn fromValue(gpa: std.mem.Allocator, decoded: pkl.Value) !");
-    try writeIdent(gpa, out, name);
-    try out.appendSlice(gpa, " {\n        const obj = try pkl.typed.asObject(decoded);\n        return .{\n");
-    for (props) |prop| {
-        const object = try asObject(prop);
-        const prop_name = (try required(object, "name")).text() orelse return error.InvalidSchema;
-        const prop_type = try required(object, "type");
-        try out.appendSlice(gpa, "            .");
-        try writeIdent(gpa, out, prop_name);
-        try out.appendSlice(gpa, " = ");
-        try writeDecode(gpa, out, prop_type, prop_name);
-        try out.appendSlice(gpa, ",\n");
-    }
-    try out.appendSlice(gpa, "        };\n    }\n\n    pub fn deinit(self: *@This(), gpa: std.mem.Allocator) void {\n");
-    for (props) |prop| {
-        const object = try asObject(prop);
-        const prop_name = (try required(object, "name")).text() orelse return error.InvalidSchema;
-        try out.appendSlice(gpa, "        pkl.typed.free(gpa, &self.");
-        try writeIdent(gpa, out, prop_name);
-        try out.appendSlice(gpa, ");\n");
-    }
-    try out.appendSlice(gpa, "    }\n};\n");
+    try out.appendSlice(gpa, "\n    pub fn fromValue(gpa: std.mem.Allocator, decoded: pkl.Value) pkl.typed.Error!@This() {\n" ++
+        "        return pkl.typed.decodeFields(@This(), gpa, decoded);\n    }\n\n" ++
+        "    pub fn deinit(self: *@This(), gpa: std.mem.Allocator) void {\n" ++
+        "        pkl.typed.freeFields(gpa, self);\n    }\n};\n");
 }
 
-fn writeDecode(gpa: Allocator, out: *std.ArrayList(u8), type_value: value.Value, prop: []const u8) !void {
+const Scope = struct {
+    props: []const value.Value,
+    classes: Classes,
+    self: Class,
+    /// Set inside a slice, which already breaks a cycle.
+    in_slice: bool = false,
+
+    fn inSlice(scope: Scope) Scope {
+        var inner = scope;
+        inner.in_slice = true;
+        return inner;
+    }
+
+    /// Names an enum must not take: it would shadow a type or repeat a member.
+    fn taken(scope: Scope, name: []const u8) !bool {
+        if (scope.classes.hasName(name)) return true;
+        for (scope.props) |prop| if (eql(try textOf(try asObject(prop), "name"), name)) return true;
+        return false;
+    }
+};
+
+fn writeEnums(
+    gpa: Allocator,
+    out: *std.ArrayList(u8),
+    type_value: value.Value,
+    prop: []const u8,
+    scope: Scope,
+    enums: *Enums,
+) !void {
+    if (try stringLiteralUnion(gpa, type_value)) |members| {
+        defer gpa.free(members);
+        const base = try pascal(gpa, prop);
+        defer gpa.free(base);
+        var name = try gpa.dupe(u8, base);
+        var owned = true;
+        errdefer if (owned) gpa.free(name);
+        var n: usize = 2;
+        while (enums.contains(name) or try scope.taken(name)) : (n += 1) {
+            const next = try std.fmt.allocPrint(gpa, "{s}{d}", .{ base, n });
+            gpa.free(name);
+            name = next;
+        }
+        try enums.names.append(gpa, name);
+        owned = false;
+        try out.appendSlice(gpa, "    pub const ");
+        try writeIdent(gpa, out, name);
+        try out.appendSlice(gpa, " = enum { ");
+        for (members, 0..) |member, i| {
+            if (i != 0) try out.appendSlice(gpa, ", ");
+            try writeIdent(gpa, out, member);
+        }
+        try out.appendSlice(gpa, " };\n");
+        return;
+    }
     const kind = try kindOf(type_value);
-    if (std.mem.eql(u8, kind, "nullable")) {
+    if (eql(kind, "nullable")) {
+        return writeEnums(gpa, out, try required(try asObject(type_value), "of"), prop, scope, enums);
+    }
+    if (!eql(kind, "declared")) return;
+    const info = try inspectDeclared(type_value);
+    for (info.args[0..info.kind.arity()]) |arg| try writeEnums(gpa, out, arg, prop, scope, enums);
+}
+
+fn writeType(gpa: Allocator, out: *std.ArrayList(u8), type_value: value.Value, enums: *Enums, scope: Scope) !void {
+    const kind = try kindOf(type_value);
+    if (eql(kind, "nullable")) {
         const inner = try required(try asObject(type_value), "of");
-        if (try declaredCallback(inner)) |callback| {
-            try out.appendSlice(gpa, "try pkl.typed.optional(");
-            try writeType(gpa, out, inner, prop);
-            try out.appendSlice(gpa, ", gpa, ");
-            try writeFieldExpr(gpa, out, prop);
-            try out.appendSlice(gpa, ", ");
-            try out.appendSlice(gpa, callback);
-            try out.append(gpa, ')');
-            return;
-        }
-        try out.appendSlice(gpa, "if (");
-        try writeFieldExpr(gpa, out, prop);
-        try out.appendSlice(gpa, " == .null) null else ");
-        try writeDecode(gpa, out, inner, prop);
-        return;
+        // `T??` is `T?` in Pkl, but nested optionals are distinct in Zig.
+        if (!eql(try kindOf(inner), "nullable")) try out.append(gpa, '?');
+        return writeType(gpa, out, inner, enums, scope);
     }
     if (try stringLiteralUnion(gpa, type_value)) |members| {
         gpa.free(members);
-        const enum_name = try pascal(gpa, prop);
-        defer gpa.free(enum_name);
-        try out.appendSlice(gpa, "try pkl.typed.asEnum(");
-        try writeIdent(gpa, out, enum_name);
-        try out.appendSlice(gpa, ", ");
-        try writeFieldExpr(gpa, out, prop);
-        try out.append(gpa, ')');
+        try writeIdent(gpa, out, enums.names.items[enums.cursor]);
+        enums.cursor += 1;
         return;
     }
-    if (std.mem.eql(u8, kind, "declared")) {
-        const info = try inspectDeclared(type_value);
-        switch (info.kind) {
-            .scalar => {
-                if (declaredCallback(type_value) catch null) |callback| {
-                    try out.appendSlice(gpa, "try ");
-                    try out.appendSlice(gpa, callback);
-                    try out.appendSlice(gpa, "(gpa, ");
-                    try writeFieldExpr(gpa, out, prop);
-                    try out.append(gpa, ')');
-                    return;
-                }
-                try out.appendSlice(gpa, "try ");
-                try writeIdent(gpa, out, info.name);
-                try out.appendSlice(gpa, ".fromValue(gpa, ");
-                try writeFieldExpr(gpa, out, prop);
-                try out.append(gpa, ')');
-                return;
-            },
-            .list => {
-                try out.appendSlice(gpa, "try pkl.typed.list(");
-                try writeType(gpa, out, info.args[0], prop);
-                try out.appendSlice(gpa, ", gpa, ");
-                try writeFieldExpr(gpa, out, prop);
-                try out.appendSlice(gpa, ", ");
-                try writeCallback(gpa, out, info.args[0]);
-                try out.append(gpa, ')');
-                return;
-            },
-            .map, .pair => {
-                const fn_name = if (info.kind == .map) "pkl.typed.map" else "pkl.typed.pair";
-                try out.appendSlice(gpa, "try ");
-                try out.appendSlice(gpa, fn_name);
-                try out.append(gpa, '(');
-                try writeType(gpa, out, info.args[0], prop);
-                try out.appendSlice(gpa, ", ");
-                try writeType(gpa, out, info.args[1], prop);
-                try out.appendSlice(gpa, ", gpa, ");
-                try writeFieldExpr(gpa, out, prop);
-                try out.appendSlice(gpa, ", ");
-                try writeCallback(gpa, out, info.args[0]);
-                try out.appendSlice(gpa, ", ");
-                try writeCallback(gpa, out, info.args[1]);
-                try out.append(gpa, ')');
-                return;
-            },
-        }
-    }
-    try out.appendSlice(gpa, "try pkl.typed.clone(gpa, ");
-    try writeFieldExpr(gpa, out, prop);
-    try out.append(gpa, ')');
-}
+    if (try isText(type_value)) return out.appendSlice(gpa, "[]u8");
+    if (!eql(kind, "declared")) return out.appendSlice(gpa, "pkl.Value");
 
-fn writeCallback(gpa: Allocator, out: *std.ArrayList(u8), type_value: value.Value) !void {
-    if (declaredCallback(type_value) catch null) |callback| {
-        try out.appendSlice(gpa, callback);
-        return;
-    }
-    const kind = kindOf(type_value) catch {
-        try out.appendSlice(gpa, "pkl.typed.clone");
-        return;
-    };
-    if (std.mem.eql(u8, kind, "declared")) {
-        const info = try inspectDeclared(type_value);
-        if (info.kind == .scalar) {
-            try writeIdent(gpa, out, info.name);
-            try out.appendSlice(gpa, ".fromValue");
-            return;
-        }
-    }
-    try out.appendSlice(gpa, "pkl.typed.clone");
-}
-
-fn writeType(gpa: Allocator, out: *std.ArrayList(u8), type_value: value.Value, prop: []const u8) !void {
-    const kind = try kindOf(type_value);
-    if (std.mem.eql(u8, kind, "nullable")) {
-        try out.append(gpa, '?');
-        try writeType(gpa, out, try required(try asObject(type_value), "of"), prop);
-        return;
-    }
-    if (try stringLiteralUnion(gpa, type_value)) |members| {
-        gpa.free(members);
-        const enum_name = try pascal(gpa, prop);
-        defer gpa.free(enum_name);
-        try writeIdent(gpa, out, enum_name);
-        return;
-    }
-    if (!std.mem.eql(u8, kind, "declared")) {
-        try out.appendSlice(gpa, "pkl.Value");
-        return;
-    }
     const info = try inspectDeclared(type_value);
     switch (info.kind) {
         .scalar => {
-            if (zigPrimitive(info.name)) |primitive| {
-                try out.appendSlice(gpa, primitive);
-            } else {
-                try writeIdent(gpa, out, info.name);
+            if (info.class) |ref| {
+                const class = scope.classes.find(ref) orelse return error.InvalidSchema;
+                if (!scope.in_slice and try holds(type_value, scope.self.ref, scope.classes, scope.classes.items.len)) try out.append(gpa, '*');
+                return writeIdent(gpa, out, class.name);
             }
+            try out.appendSlice(gpa, zigPrimitive(info.name) orelse "pkl.Value");
         },
         .list => {
             try out.appendSlice(gpa, "[]");
-            try writeType(gpa, out, info.args[0], prop);
+            try writeType(gpa, out, info.args[0], enums, scope.inSlice());
         },
-        .map => {
-            try out.appendSlice(gpa, "pkl.typed.Entries(");
-            try writeType(gpa, out, info.args[0], prop);
+        .map, .pair => {
+            const inner = if (info.kind == .map) scope.inSlice() else scope;
+            try out.appendSlice(gpa, if (info.kind == .map) "pkl.typed.Entries(" else "pkl.typed.PairOf(");
+            try writeType(gpa, out, info.args[0], enums, inner);
             try out.appendSlice(gpa, ", ");
-            try writeType(gpa, out, info.args[1], prop);
-            try out.append(gpa, ')');
-        },
-        .pair => {
-            try out.appendSlice(gpa, "pkl.typed.PairOf(");
-            try writeType(gpa, out, info.args[0], prop);
-            try out.appendSlice(gpa, ", ");
-            try writeType(gpa, out, info.args[1], prop);
+            try writeType(gpa, out, info.args[1], enums, inner);
             try out.append(gpa, ')');
         },
     }
 }
 
-const DeclaredKind = enum { scalar, list, map, pair };
+const DeclaredKind = enum {
+    scalar,
+    list,
+    map,
+    pair,
+
+    fn arity(self: DeclaredKind) usize {
+        return switch (self) {
+            .scalar => 0,
+            .list => 1,
+            .map, .pair => 2,
+        };
+    }
+};
 const Declared = struct {
     name: []const u8,
     args: []const value.Value,
     kind: DeclaredKind,
+    /// `Class.ref` when this is not a class of the standard library.
+    class: ?[]const u8 = null,
 };
 
 fn inspectDeclared(type_value: value.Value) !Declared {
     const object = try asObject(type_value);
     const name = (try required(object, "name")).text() orelse return error.InvalidSchema;
     const args = listOrEmpty(object.get("args"));
+    if (optionalString(object.get("classRef"))) |ref| return .{ .name = name, .args = args, .kind = .scalar, .class = ref };
     if (eql(name, "List") or eql(name, "Listing") or eql(name, "Set") or eql(name, "Collection")) {
         if (args.len < 1) return error.InvalidSchema;
         return .{ .name = name, .args = args, .kind = .list };
@@ -388,61 +442,60 @@ fn inspectDeclared(type_value: value.Value) !Declared {
     return .{ .name = name, .args = args, .kind = .scalar };
 }
 
+/// Aliases such as `UInt8` and `Char` are resolved before this point.
 fn zigPrimitive(name: []const u8) ?[]const u8 {
-    if (eql(name, "String") or eql(name, "Char") or eql(name, "Bytes")) return "[]u8";
-    if (eql(name, "Int") or eql(name, "Int8") or eql(name, "Int16") or eql(name, "Int32") or
-        eql(name, "UInt") or eql(name, "UInt8") or eql(name, "UInt16") or eql(name, "UInt32"))
-        return "i64";
+    if (eql(name, "String") or eql(name, "Bytes")) return "[]u8";
+    if (eql(name, "Int")) return "i64";
     if (eql(name, "Float")) return "f64";
     if (eql(name, "Boolean")) return "bool";
     if (eql(name, "Duration")) return "pkl.Duration";
     if (eql(name, "DataSize")) return "pkl.DataSize";
     if (eql(name, "IntSeq")) return "pkl.IntSeq";
-    if (eql(name, "Any") or eql(name, "Object") or eql(name, "Dynamic") or eql(name, "Number")) return "pkl.Value";
     return null;
 }
 
-fn declaredCallback(type_value: value.Value) !?[]const u8 {
+/// Whether every value of the type is a string.
+fn isText(type_value: value.Value) !bool {
     const kind = try kindOf(type_value);
-    if (!eql(kind, "declared")) return null;
-    const info = try inspectDeclared(type_value);
-    if (info.kind != .scalar) return null;
-    const name = info.name;
-    if (eql(name, "String") or eql(name, "Char")) return "pkl.typed.dupeString";
-    if (eql(name, "Bytes")) return "pkl.typed.dupeBytes";
-    if (eql(name, "Int") or eql(name, "Int8") or eql(name, "Int16") or eql(name, "Int32") or
-        eql(name, "UInt") or eql(name, "UInt8") or eql(name, "UInt16") or eql(name, "UInt32"))
-        return "pkl.typed.asInt";
-    if (eql(name, "Float")) return "pkl.typed.asFloat";
-    if (eql(name, "Boolean")) return "pkl.typed.asBool";
-    if (eql(name, "Duration")) return "pkl.typed.asDuration";
-    if (eql(name, "DataSize")) return "pkl.typed.asDataSize";
-    if (eql(name, "IntSeq")) return "pkl.typed.asIntSeq";
-    if (eql(name, "Any") or eql(name, "Object") or eql(name, "Dynamic") or eql(name, "Number")) return "pkl.typed.clone";
-    return null;
+    if (eql(kind, "stringLiteral")) return true;
+    if (eql(kind, "declared")) {
+        const info = try inspectDeclared(type_value);
+        return info.class == null and eql(info.name, "String");
+    }
+    if (!eql(kind, "union")) return false;
+    for (listOrEmpty((try asObject(type_value)).get("members"))) |member| {
+        if (!try isText(member)) return false;
+    }
+    return true;
 }
 
+/// The members of a union of string literals, or null when `type_value` is
+/// something else or has a member that cannot name an enum field.
 fn stringLiteralUnion(gpa: Allocator, type_value: value.Value) !?[]const []const u8 {
-    const kind = kindOf(type_value) catch return null;
-    if (!eql(kind, "union")) return null;
+    if (!eql(try kindOf(type_value), "union")) return null;
     const members = listOrEmpty((try asObject(type_value)).get("members"));
-    if (members.len == 0) return null;
-    for (members) |member| {
-        const member_kind = kindOf(member) catch return null;
-        if (!eql(member_kind, "stringLiteral")) return null;
-    }
-    const out = try gpa.alloc([]const u8, members.len);
-    errdefer gpa.free(out);
-    for (members, out) |member, *slot| {
-        slot.* = (try required(try asObject(member), "value")).text() orelse return error.InvalidSchema;
-    }
-    return out;
+    var out: std.ArrayList([]const u8) = .empty;
+    defer out.deinit(gpa);
+    if (!try collectLiterals(gpa, members, &out) or out.items.len == 0) return null;
+    return try out.toOwnedSlice(gpa);
 }
 
-fn writeFieldExpr(gpa: Allocator, out: *std.ArrayList(u8), prop: []const u8) !void {
-    try out.appendSlice(gpa, "try pkl.typed.field(obj, \"");
-    try appendEscaped(gpa, out, prop);
-    try out.appendSlice(gpa, "\")");
+fn collectLiterals(gpa: Allocator, members: []const value.Value, out: *std.ArrayList([]const u8)) !bool {
+    next: for (members) |member| {
+        const object = try asObject(member);
+        const kind = try kindOf(member);
+        if (eql(kind, "union")) {
+            if (!try collectLiterals(gpa, listOrEmpty(object.get("members")), out)) return false;
+            continue;
+        }
+        if (!eql(kind, "stringLiteral")) return false;
+        const text = (try required(object, "value")).text() orelse return error.InvalidSchema;
+        if (text.len == 0) return false;
+        for (text) |c| if (std.ascii.isControl(c)) return false;
+        for (out.items) |seen| if (eql(seen, text)) continue :next;
+        try out.append(gpa, text);
+    }
+    return true;
 }
 
 fn writeDoc(gpa: Allocator, out: *std.ArrayList(u8), doc: []const u8, indent: []const u8) !void {
@@ -450,13 +503,7 @@ fn writeDoc(gpa: Allocator, out: *std.ArrayList(u8), doc: []const u8, indent: []
     while (lines.next()) |line| {
         try out.appendSlice(gpa, indent);
         try out.appendSlice(gpa, "/// ");
-        var rest = line;
-        while (std.mem.indexOf(u8, rest, "*/")) |index| {
-            try out.appendSlice(gpa, rest[0..index]);
-            try out.appendSlice(gpa, "* /");
-            rest = rest[index + 2 ..];
-        }
-        try out.appendSlice(gpa, rest);
+        try out.appendSlice(gpa, line);
         try out.append(gpa, '\n');
     }
 }
@@ -475,7 +522,7 @@ fn writeIdent(gpa: Allocator, out: *std.ArrayList(u8), name: []const u8) !void {
 }
 
 fn isIdent(name: []const u8) bool {
-    if (name.len == 0 or isKeyword(name)) return false;
+    if (name.len == 0 or eql(name, "_") or isKeyword(name)) return false;
     switch (name[0]) {
         'A'...'Z', 'a'...'z', '_' => {},
         else => return false,
@@ -489,17 +536,17 @@ fn isIdent(name: []const u8) bool {
 
 fn isKeyword(name: []const u8) bool {
     const keywords = [_][]const u8{
-        "addrspace",     "align",    "allowzero", "and",           "anyframe",
-        "anytype",       "asm",      "async",     "await",         "break",
-        "callconv",      "catch",    "comptime",  "const",         "continue",
-        "defer",         "else",     "enum",      "errdefer",      "error",
-        "export",        "extern",   "fn",        "for",           "if",
-        "inline",        "noalias",  "noinline",  "nosuspend",     "opaque",
-        "or",            "orelse",   "packed",    "pub",           "resume",
-        "return",        "linksection", "struct", "suspend",       "switch",
-        "test",          "threadlocal", "try",    "union",         "unreachable",
-        "usingnamespace", "var",     "volatile",  "while",         "true",
-        "false",         "null",     "undefined",
+        "addrspace",      "align",       "allowzero", "and",       "anyframe",
+        "anytype",        "asm",         "async",     "await",     "break",
+        "callconv",       "catch",       "comptime",  "const",     "continue",
+        "defer",          "else",        "enum",      "errdefer",  "error",
+        "export",         "extern",      "fn",        "for",       "if",
+        "inline",         "noalias",     "noinline",  "nosuspend", "opaque",
+        "or",             "orelse",      "packed",    "pub",       "resume",
+        "return",         "linksection", "struct",    "suspend",   "switch",
+        "test",           "threadlocal", "try",       "union",     "unreachable",
+        "usingnamespace", "var",         "volatile",  "while",     "true",
+        "false",          "null",        "undefined",
     };
     for (keywords) |keyword| if (std.mem.eql(u8, keyword, name)) return true;
     return false;

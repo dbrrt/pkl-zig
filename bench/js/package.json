@@ -1,0 +1,6 @@
+{
+  "name": "pkl-zig-bench",
+  "private": true,
+  "type": "module",
+  "dependencies": { "@pkl-community/pkl-typescript": "0.0.17" }
+}

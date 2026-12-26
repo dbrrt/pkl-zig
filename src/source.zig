@@ -43,3 +43,16 @@ pub fn fileUriFromAbsolute(gpa: Allocator, absolute: []const u8) Allocator.Error
     }
     return out.toOwnedSlice(gpa);
 }
+
+test "file URIs escape reserved and non-ASCII bytes" {
+    const uri = try fileUriFromAbsolute(std.testing.allocator, "/a b/100%/é#?.pkl");
+    defer std.testing.allocator.free(uri);
+    try std.testing.expectEqualStrings("file:///a%20b/100%25/%C3%A9%23%3F.pkl", uri);
+}
+
+test "a file URI needs an existing file" {
+    try std.testing.expectError(
+        error.FileNotFound,
+        fileUri(std.testing.allocator, std.testing.io, "does/not/exist.pkl"),
+    );
+}

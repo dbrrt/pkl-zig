@@ -1,0 +1,21 @@
+/// Imported by `schema.pkl`.
+module other
+
+setting: String = "default"
+
+class Thing {
+  v: Int
+  part: Part
+}
+
+/// Only reachable through `Thing`.
+class Part {
+  size: Int
+}
+
+/// Same name as a class of the importing module.
+class Duration {
+  ticks: Int
+}
+
+class Unused {}

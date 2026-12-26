@@ -1,0 +1,51 @@
+---
+title: Values
+description: How each Pkl type is represented in pkl.Value.
+icon: shapes
+---
+
+`pkl.Value` is a tagged union.
+
+| Pkl | Tag | Payload |
+| --- | --- | --- |
+| `null` | `null` | |
+| `Boolean` | `boolean` | `bool` |
+| `Int` | `int` | `i64` |
+| `Float` | `float` | `f64` |
+| `String` | `string` | `[]u8` |
+| `Bytes` | `bytes` | `[]u8` |
+| `List`, `Listing` | `list` | `[]Value` |
+| `Set` | `set` | `[]Value` |
+| `Map`, `Mapping` | `map` | `[]Entry`, with `key` and `value` |
+| A module, `Typed` or `Dynamic` object | `object` | `Object` |
+| `Duration` | `duration` | `Duration` |
+| `DataSize` | `data_size` | `DataSize` |
+| `Pair` | `pair` | `*Pair`, with `first` and `second` |
+| `IntSeq` | `int_seq` | `IntSeq` |
+| `Regex` | `regex` | The pattern, `[]u8` |
+| `Class`, `TypeAlias` | `class_ref`, `type_alias` | `NameRef`, with `name` and `module_uri` |
+
+A function has no representation. Evaluating to one is `error.Binding`.
+
+## Helpers
+
+- `value.get("name")` returns a property of an object, or `null`.
+- `value.text()` returns the string, or `null` for another type.
+- `value.clone(gpa)` makes a deep copy. Free it with `copy.deinit(gpa)`.
+
+## Object
+
+`class_name` and `module_uri` name the class. A `Dynamic` object can have three kinds of members, kept apart: `properties` by name, `entries` by key, and `elements` by position.
+
+## Duration and DataSize
+
+Both keep the number and unit written in Pkl. `toUnit` converts, and `toNanos` and `toBytes` are short forms.
+
+```zig
+const timeout = decoded.value.get("timeout").?.duration; // 30.s
+const ms = timeout.toUnit(.ms); // 30000
+```
+
+## IntSeq
+
+`iterator()` yields each number, both ends included. `toOwnedSlice(gpa)` collects them.

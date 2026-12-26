@@ -1,0 +1,45 @@
+---
+title: Introduction
+description: Evaluate Pkl modules from Zig, and decode them into Zig types.
+icon: book-open
+---
+
+[Pkl](https://pkl-lang.org) is Apple's language for configuration with types and validation. pkl-zig runs the `pkl` program in the background and talks to it over the same message protocol as the official Go and Swift bindings.
+
+<CodeGroup>
+```pkl config.pkl
+host: String = "localhost"
+port: Int(isBetween(1, 65535)) = 8080
+timeout: Duration = 30.s
+level: "debug"|"info"|"error" = "info"
+```
+```zig main.zig
+const Config = struct {
+    host: []const u8,
+    port: u16,
+    timeout: pkl.Duration,
+    level: enum { debug, info, @"error" },
+};
+
+var decoded = try ev.evaluateModule(pkl.uriSource(uri));
+defer decoded.deinit();
+
+var config = try pkl.typed.decode(Config, gpa, decoded.value);
+defer pkl.typed.free(gpa, &config);
+```
+</CodeGroup>
+
+<Columns cols={2}>
+  <Card title="Install" icon="download" href="/guide/install">
+    Add the package and the `pkl` program.
+  </Card>
+  <Card title="Evaluate" icon="play" href="/guide/evaluate">
+    Modules, expressions, and rendered output.
+  </Card>
+  <Card title="Decode" icon="braces" href="/guide/decode">
+    Fill a Zig struct from a Pkl object.
+  </Card>
+  <Card title="Generate" icon="wand" href="/guide/generate">
+    Write the structs from a Pkl schema.
+  </Card>
+</Columns>

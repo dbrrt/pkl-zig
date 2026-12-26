@@ -1,0 +1,49 @@
+---
+title: External readers
+description: Run a reader as its own program, or write one in Zig.
+icon: terminal
+---
+
+An external reader is a program that Pkl starts to serve a URI scheme. Any Pkl host can use it, whatever language it is written in.
+
+## Use one
+
+```zig
+var ev = try pkl.Evaluator.open(gpa, io, environ, .{
+    .allowed_resources = &.{"greet:"},
+    .external_resource_readers = &.{.{
+        .scheme = "greet",
+        .executable = "greet-reader",
+        .arguments = &.{},
+    }},
+});
+```
+
+`external_module_readers` does the same for `import`. `executable` is a path, or a name on `PATH`.
+
+## Write one
+
+Give `serveExternal` the same readers that an evaluator takes. It returns when Pkl is done.
+
+```zig
+pub fn main(init: std.process.Init) !void {
+    try pkl.serveExternal(init.gpa, init.io, .{
+        .resources = &.{.{
+            .scheme = "greet",
+            .has_hierarchical_uris = false,
+            .is_globbable = false,
+            .read = read,
+        }},
+    });
+}
+```
+
+<Warning>Standard output carries the protocol. Print to standard error only.</Warning>
+
+[`examples/external_reader.zig`](https://github.com/dbrrt/pkl-zig/blob/main/examples/external_reader.zig) is a complete one. Try it with the `pkl` program:
+
+```bash
+zig build example
+pkl eval --external-resource-reader greet=zig-out/bin/greet-reader \
+  --allowed-resources greet: -x 'read("greet:Zig").text' module.pkl
+```

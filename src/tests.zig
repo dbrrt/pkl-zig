@@ -36,7 +36,7 @@ fn pklCommand(gpa: std.mem.Allocator) ![]u8 {
     if (std.process.Environ.getAlloc(std.testing.environ, gpa, "PKL_EXECUTABLE")) |command| {
         return command;
     } else |_| {}
-    return gpa.dupe(u8, "/tmp/pkl");
+    return gpa.dupe(u8, "pkl");
 }
 
 fn openEvaluator(options: evaluator.Options) !evaluator.Evaluator {

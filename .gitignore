@@ -1,3 +1,9 @@
 .zig-cache/
 .zig-out/
 zig-out/
+bench/js/node_modules/
+bench/py/.venv/
+bench/rs/target/
+bench/swift/.build/
+bench/go/bench
+docs/dist/

@@ -1,0 +1,62 @@
+---
+title: Decode
+description: Fill Zig types from Pkl values.
+icon: braces
+---
+
+`pkl.typed.decode` copies a value into a Zig type. The fields of a struct are matched to Pkl properties by name.
+
+```zig
+const Config = struct {
+    host: []const u8,
+    port: u16,
+    nickname: ?[]const u8,
+    labels: pkl.typed.Entries([]u8, []u8),
+};
+
+var config = try pkl.typed.decode(Config, gpa, decoded.value);
+defer pkl.typed.free(gpa, &config);
+```
+
+The result owns its memory, so you can call `decoded.deinit()` first.
+
+## Supported types
+
+| Zig | Pkl |
+| --- | --- |
+| `bool` | `Boolean` |
+| Any integer | `Int`. A number that does not fit is `error.TypeMismatch` |
+| Any float | `Float` or `Int` |
+| `[]u8`, `[]const u8` | `String` or `Bytes` |
+| `enum` | `String`, matched to the tag name |
+| `?T` | `null`, a missing property, or `T` |
+| `*T` | `T`, in its own allocation. This lets a struct hold itself: `next: ?*Node` |
+| `[]T` | `List`, `Listing` or `Set` |
+| `pkl.typed.Entries(K, V)` | `Map` or `Mapping`, in order |
+| `pkl.typed.PairOf(A, B)` | `Pair` |
+| `pkl.Duration`, `pkl.DataSize`, `pkl.IntSeq` | The type of the same name |
+| `pkl.Value` | Anything, copied as it is |
+| `struct` | An object |
+
+## Rules
+
+- A property that is missing is `error.MissingField`, unless its field is optional.
+- A property with no field is ignored.
+- Default values of struct fields are not used. Put defaults in the Pkl module.
+- On an error, everything allocated so far is freed.
+
+## Decode a struct yourself
+
+A struct with a `fromValue` function is decoded by it, at any depth. Give it a `deinit` if it owns memory.
+
+```zig
+const Port = struct {
+    number: u16,
+
+    pub fn fromValue(gpa: std.mem.Allocator, decoded: pkl.Value) pkl.typed.Error!Port {
+        const number = try pkl.typed.decode(u16, gpa, decoded);
+        if (number < 1024) return error.TypeMismatch;
+        return .{ .number = number };
+    }
+};
+```

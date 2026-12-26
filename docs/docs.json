@@ -1,0 +1,40 @@
+{
+  "$schema": "https://mintlify.com/docs.json",
+  "name": "pkl-zig",
+  "description": "Pkl configuration for Zig. Evaluate modules and decode them into Zig types.",
+  "theme": "aspen",
+  "version": 2,
+  "colors": {
+    "primary": "#A35A08",
+    "light": "#F7A41D"
+  },
+  "icons": { "library": "lucide" },
+  "navbar": {
+    "links": [{ "type": "github", "href": "https://github.com/dbrrt/pkl-zig" }]
+  },
+  "footer": {
+    "socials": { "github": "https://github.com/dbrrt/pkl-zig" }
+  },
+  "navigation": {
+    "groups": [
+      {
+        "group": "Guide",
+        "pages": [
+          "index",
+          "guide/install",
+          "guide/evaluate",
+          "guide/decode",
+          "guide/generate",
+          "guide/readers",
+          "guide/external-readers",
+          "guide/projects",
+          "guide/errors"
+        ]
+      },
+      {
+        "group": "Reference",
+        "pages": ["reference/options", "reference/types", "reference/performance", "reference/limits"]
+      }
+    ]
+  }
+}

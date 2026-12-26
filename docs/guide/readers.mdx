@@ -1,0 +1,58 @@
+---
+title: Readers and logs
+description: Serve modules and resources from Zig, and receive trace output.
+icon: plug
+---
+
+A reader answers `read` and `import` for a URI scheme you choose. It runs in your program. To use one from other programs too, make it an [external reader](/guide/external-readers).
+
+## Resources
+
+```zig
+fn readSecret(_: ?*anyopaque, uri: []const u8, gpa: std.mem.Allocator) anyerror![]u8 {
+    return gpa.dupe(u8, lookup(uri["secret:".len..]) orelse return error.UnknownSecret);
+}
+
+var ev = try pkl.Evaluator.open(gpa, io, environ, .{
+    .allowed_resources = &.{ "secret:", "prop:" },
+    .resource_readers = &.{.{
+        .scheme = "secret",
+        .has_hierarchical_uris = false,
+        .is_globbable = false,
+        .read = readSecret,
+    }},
+});
+```
+
+```pkl
+token = read("secret:token").text
+```
+
+The scheme must be in `allowed_resources`, or `allowed_modules` for a module reader. Setting either replaces the default list.
+
+## Modules
+
+A `ModuleReader` works the same way and returns Pkl source. It has one more field, `is_local`, which allows triple-dot imports.
+
+## Globs
+
+For `read*` and `import*`, set `is_globbable` and add a `list` function. It returns the elements of a folder:
+
+```zig
+fn list(_: ?*anyopaque, uri: []const u8, gpa: std.mem.Allocator) anyerror![]pkl.PathElement
+```
+
+## Rules
+
+- Allocate results with the `gpa` you are given. The evaluator frees them, including each `PathElement.name`.
+- An error from a reader fails the evaluation, and its name is in the diagnostic.
+- `context` is passed back to your functions, for state.
+- A reader must not call the evaluator it serves.
+
+## Logs
+
+`trace()` calls and warnings go to `Options.logger`. The default drops them. `pkl.stderr_logger` prints them.
+
+```zig
+var ev = try pkl.Evaluator.open(gpa, io, environ, .{ .logger = pkl.stderr_logger });
+```

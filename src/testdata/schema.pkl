@@ -1,0 +1,84 @@
+/// A schema with the shapes that are easy to get wrong.
+module schema
+
+import "other.pkl"
+
+typealias Port = Int(isBetween(1, 65535))
+typealias Level = "low"|"high"
+typealias Names = Listing<String>
+
+abstract class Animal {
+  name: String
+}
+
+class Dog extends Animal {
+  breed: String
+  hidden secret: String = "not exported"
+  puppies: Listing<Dog>
+}
+
+/// Holds itself, directly and through another class.
+class Node {
+  value: Int
+  next: Node?
+  children: Listing<Node>
+  link: Link?
+}
+
+class Link {
+  target: Node?
+  ends: Pair<Int, Link?>?
+}
+
+/// Same name as the enum that `modes` would get.
+class Modes {
+  on: Boolean = true
+}
+
+/// Same name as a built-in type.
+class Duration {
+  text: String = "soon"
+}
+
+/// Same name as the module.
+class Schema {
+  id: Int = 1
+}
+
+port: Port = 8080
+level: Level = "low"
+names: Names = new { "a" }
+nested: Listing<Listing<String>> = new { new { "x"; "y" }; new {} }
+modes: Listing<"a"|"b-c"> = new { "b-c" }
+maybeMode: ("on"|"off")? = null
+maybeInts: Listing<Int?> = new { 1; null }
+byName: Mapping<String, Listing<Int>> = new { ["k"] = new { 1; 2 } }
+choices: Pair<"x"|"y", "z"|"w"> = Pair("y", "z")
+dogs: Listing<Dog> = new {
+  new { name = "Rex"; breed = "lab"; puppies { new { name = "Bit"; breed = "lab" } } }
+}
+feature: Modes = new {}
+custom: Duration = new {}
+self: Schema = new {}
+foreign: other.Thing = new { v = 7; part { size = 3 } }
+clash: other.Duration = new { ticks = 9 }
+whole: other = new { setting = "changed" }
+chain: Node = new {
+  value = 1
+  next = new { value = 2; next = new { value = 3 } }
+  children { new { value = 4 } }
+  link = new { target = new { value = 5 }; ends = Pair(1, new Link {}) }
+}
+mixed: Int|String = 5
+withEmpty: ""|"x" = ""
+url: Uri = "https://example.com"
+pattern: Regex = Regex("a+")
+number: Number = 4
+hidden internal: Int = 4
+untyped = 3
+raw: Bytes = Bytes(0, 255)
+seq: IntSeq = IntSeq(0, 5)
+u8: UInt8 = 255
+`error`: String = "keyword"
+`with space`: Int = 1
+dynamic: Dynamic = new { q = 1; ["k"] = 2; 3 }

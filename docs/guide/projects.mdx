@@ -1,0 +1,28 @@
+---
+title: Projects
+description: Use the settings and dependencies of a PklProject.
+icon: folder
+---
+
+`openProject` reads the `PklProject` file of a folder and applies it to the evaluator.
+
+```zig
+var ev = try pkl.Evaluator.openProject(gpa, io, environ, "config", .{});
+defer ev.deinit();
+```
+
+If the project has dependencies, run `pkl project resolve` first. Modules can then import them as `@name/module.pkl`.
+
+## Settings
+
+These `evaluatorSettings` are used, unless you set the matching option yourself:
+
+`externalProperties`, `env`, `allowedModules`, `allowedResources`, `modulePath`, `timeout`, `moduleCacheDir`, `noCache`, `rootDir`, `http`, `traceMode`, `externalModuleReaders`, `externalResourceReaders`
+
+Relative paths start from the project folder. A `PklProject` that is missing or does not evaluate fails `openProject`, so its restrictions are never dropped silently.
+
+`color` has no effect here. `http.proxy.noProxy` is used only together with `http.proxy.address`.
+
+## Package cache
+
+Packages are not cached unless `cache_dir` or `moduleCacheDir` is set. The `pkl` program itself uses `~/.pkl/cache`.

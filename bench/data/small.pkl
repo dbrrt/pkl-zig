@@ -1,0 +1,5 @@
+name: String = "svc"
+replicas: Int = 3
+enabled: Boolean = true
+ratio: Float = 0.5
+tags: Listing<String> = new { "a"; "b"; "c" }

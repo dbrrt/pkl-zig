@@ -1,0 +1,75 @@
+---
+title: Evaluate
+description: Run a module, one expression, or a renderer.
+icon: play
+---
+
+An `Evaluator` owns one `pkl` process. Open it once and reuse it: [starting one](/reference/performance) costs far more than a request.
+
+```zig
+var ev = try pkl.Evaluator.open(gpa, io, environ, .{});
+defer ev.deinit();
+```
+
+In a program with `pub fn main(init: std.process.Init)`, these are `init.gpa`, `init.io` and `init.minimal.environ`.
+
+## Pick a source
+
+| Source | Use it for |
+| --- | --- |
+| `pkl.textSource(text)` | Pkl source in memory |
+| `pkl.textSourceUri(text, uri)` | The same, with a URI that relative imports start from |
+| `pkl.uriSource(uri)` | A `file:`, `https:`, `package:` or `modulepath:` URI |
+
+`pkl.fileUri(gpa, io, path)` makes the URI of a file that exists. Free it with `gpa`.
+
+## Pick a method
+
+| Method | Returns |
+| --- | --- |
+| `evaluateModule(source)` | Every property of the module, as `Decoded` |
+| `evaluateExpression(source, "a.b[0]")` | One expression inside the module, as `Decoded` |
+| `evaluateOutputText(source)` | The rendered text, in the format of `Options.output_format` |
+| `evaluateOutputBytes(source)` | The rendered output as bytes |
+| `evaluateOutputValue(source)` | `output.value`, as `Decoded` |
+| `evaluateOutputFiles(source)` | The files a module declares in `output.files`, as names and contents |
+| `evaluateOutputJson(source)` | The module rendered as JSON and parsed by `std.json` |
+| `evaluateRaw(source, expr)` | The undecoded `pkl-binary` bytes |
+
+`evaluateOutputText`, `evaluateOutputBytes` and `evaluateRaw` return memory you free with the allocator of the evaluator.
+
+```zig Write every output file
+var files = try ev.evaluateOutputFiles(source);
+defer files.deinit(gpa);
+for (files.items) |file| std.debug.print("{s}: {d} bytes\n", .{ file.key, file.value.len });
+```
+
+## Read a value
+
+`Decoded.value` is a [`Value`](/reference/types). It lives until `decoded.deinit()`.
+
+```zig
+var decoded = try ev.evaluateModule(pkl.textSource("name = \"svc\"\nports = List(80, 443)"));
+defer decoded.deinit();
+
+const name = decoded.value.get("name").?.string;
+const ports = decoded.value.get("ports").?.list;
+```
+
+To keep part of it longer, copy it with `value.clone(gpa)` or [decode it](/guide/decode).
+
+## Share one process
+
+A `Manager` runs several evaluators with different options in the same `pkl` process.
+
+```zig
+var manager = try pkl.Manager.open(gpa, io, environ, .{});
+defer manager.deinit();
+
+var staging = try manager.evaluator(.{ .properties = &.{.{ .name = "env", .value = "staging" }} });
+defer staging.deinit();
+```
+
+<Warning>Close every evaluator before its manager. An evaluator points into the manager.</Warning>
+
+Calls block until `pkl` answers. An evaluator, and all evaluators of one manager, must be used from one thread at a time.

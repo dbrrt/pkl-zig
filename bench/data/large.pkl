@@ -1,0 +1,15 @@
+class Item {
+  id: Int
+  name: String
+  enabled: Boolean
+  ratio: Float
+  tags: List<String>
+}
+
+items: List<Item> = IntSeq(1, 10000).map((i) -> new Item {
+  id = i
+  name = "item-\(i)"
+  enabled = i.isEven
+  ratio = i / 4
+  tags = List("alpha", "beta")
+})

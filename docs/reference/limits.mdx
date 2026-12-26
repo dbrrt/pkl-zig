@@ -1,0 +1,11 @@
+---
+title: Limits
+description: What pkl-zig does not do.
+icon: ban
+---
+
+- It needs the `pkl` program at run time. It does not contain an evaluator.
+- Calls block. There is no way to cancel one, except `timeout_seconds`.
+- An evaluator and its manager are for one thread at a time.
+- The options cover the protocol of Pkl 0.31. HTTP headers and other settings that newer versions add are not sent.
+- The tests run on Linux with Pkl 0.31.1. Other systems are not tested.

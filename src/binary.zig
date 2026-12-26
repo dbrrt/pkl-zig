@@ -187,7 +187,7 @@ fn decodeObject(allocator: Allocator, r: *Reader, len: u32) Error!value.Value {
         object.properties.deinit(allocator);
     }
 
-    for (0..members.array) |_| try readMember(allocator, r, &object, &entries, &elements);
+    for (0..members.array) |_| try readMember(allocator, r, members.array, &object, &entries, &elements);
     object.entries = try entries.toOwnedSlice(allocator);
     errdefer {
         for (object.entries) |*entry| {
@@ -210,6 +210,7 @@ fn decodeObject(allocator: Allocator, r: *Reader, len: u32) Error!value.Value {
 fn readMember(
     allocator: Allocator,
     r: *Reader,
+    member_count: u32,
     object: *value.Object,
     entries: *std.ArrayList(value.Entry),
     elements: *std.ArrayList(value.Value),
@@ -247,7 +248,8 @@ fn readMember(
         },
         Code.element => {
             const index = try expectInt(r);
-            if (index < 0) return error.InvalidPkl;
+            // Every element is a member, so a larger index is corrupt input.
+            if (index < 0 or index >= member_count) return error.InvalidPkl;
             var member = try decodeValue(allocator, r);
             errdefer member.deinit(allocator);
             const at: usize = @intCast(index);
@@ -291,6 +293,7 @@ fn decodeMap(allocator: Allocator, r: *Reader) Error!value.Value {
     }
     for (entries) |*entry| {
         entry.key = try decodeValue(allocator, r);
+        errdefer entry.key.deinit(allocator);
         entry.value = try decodeValue(allocator, r);
         filled += 1;
     }
@@ -410,4 +413,173 @@ test "decodes primitives and a typed object" {
     try std.testing.expectEqual(@as(i64, 1), pair.first.int);
     try std.testing.expectEqual(@as(i64, 2), pair.second.int);
     try std.testing.expectEqualStrings("prod", decoded.object.entries[0].value.string);
+}
+
+fn everyKind(enc: *msgpack.Encoder) !void {
+    try enc.array(4);
+    try enc.int(Code.object);
+    try enc.string("Everything");
+    try enc.string("repl:text");
+    const members = 14;
+    try enc.array(members);
+    const names = [_][]const u8{ "map", "mapping", "list", "set", "duration", "size", "pair", "seq", "regex", "class", "alias", "bytes" };
+    for (names, 0..) |name, i| {
+        try enc.array(3);
+        try enc.int(Code.property);
+        try enc.string(name);
+        switch (i) {
+            0, 1 => {
+                try enc.array(2);
+                try enc.int(if (i == 0) Code.map else Code.mapping);
+                try enc.map(1);
+                try enc.string("key");
+                try enc.string("value");
+            },
+            2, 3 => {
+                try enc.array(2);
+                try enc.int(if (i == 2) Code.list else Code.set);
+                try enc.array(2);
+                try enc.string("a");
+                try enc.nil();
+            },
+            4, 5 => {
+                try enc.array(3);
+                try enc.int(if (i == 4) Code.duration else Code.data_size);
+                try enc.int(5);
+                try enc.string(if (i == 4) "min" else "gib");
+            },
+            6 => {
+                try enc.array(3);
+                try enc.int(Code.pair);
+                try enc.string("first");
+                try enc.string("second");
+            },
+            7 => {
+                try enc.array(4);
+                try enc.int(Code.int_seq);
+                try enc.int(1);
+                try enc.int(9);
+                try enc.int(2);
+            },
+            8 => {
+                try enc.array(2);
+                try enc.int(Code.regex);
+                try enc.string("a+");
+            },
+            9, 10 => {
+                try enc.array(3);
+                try enc.int(if (i == 9) Code.class else Code.type_alias);
+                try enc.string("Name");
+                try enc.string("pkl:base");
+            },
+            else => {
+                try enc.array(2);
+                try enc.int(Code.bytes);
+                try enc.binary(&.{ 0, 255 });
+            },
+        }
+    }
+    try enc.array(3);
+    try enc.int(Code.entry);
+    try enc.string("entry key");
+    try enc.string("entry value");
+    try enc.array(3);
+    try enc.int(Code.element);
+    try enc.int(0);
+    try enc.string("element");
+}
+
+fn decodeAndFree(gpa: Allocator, bytes: []const u8) !void {
+    var decoded = try decode(gpa, bytes);
+    decoded.deinit(gpa);
+}
+
+fn cloneAndFree(gpa: Allocator, original: value.Value) !void {
+    var copy = try original.clone(gpa);
+    copy.deinit(gpa);
+}
+
+test "every type code decodes, clones, and frees when any allocation fails" {
+    const gpa = std.testing.allocator;
+    var enc = msgpack.Encoder.init(gpa);
+    defer enc.deinit();
+    try everyKind(&enc);
+
+    var decoded = try decode(gpa, enc.bytes.items);
+    defer decoded.deinit(gpa);
+    try std.testing.expectEqualStrings("value", decoded.get("mapping").?.map[0].value.string);
+    try std.testing.expect(decoded.get("set").?.set[1] == .null);
+    try std.testing.expectEqual(value.DurationUnit.min, decoded.get("duration").?.duration.unit);
+    try std.testing.expectEqual(value.DataSizeUnit.gib, decoded.get("size").?.data_size.unit);
+    try std.testing.expectEqualStrings("a+", decoded.get("regex").?.regex);
+    try std.testing.expectEqualStrings("pkl:base", decoded.get("alias").?.type_alias.module_uri);
+    try std.testing.expectEqualSlices(u8, &.{ 0, 255 }, decoded.get("bytes").?.bytes);
+    try std.testing.expectEqualStrings("element", decoded.object.elements[0].string);
+
+    try std.testing.checkAllAllocationFailures(gpa, decodeAndFree, .{enc.bytes.items});
+    try std.testing.checkAllAllocationFailures(gpa, cloneAndFree, .{decoded});
+}
+
+test "input cut at any byte is an error and leaks nothing" {
+    const gpa = std.testing.allocator;
+    var enc = msgpack.Encoder.init(gpa);
+    defer enc.deinit();
+    try everyKind(&enc);
+    for (0..enc.bytes.items.len) |len| {
+        try std.testing.expectError(error.EndOfStream, decode(gpa, enc.bytes.items[0..len]));
+    }
+}
+
+test "slots added by a newer pkl are skipped" {
+    const gpa = std.testing.allocator;
+    var enc = msgpack.Encoder.init(gpa);
+    defer enc.deinit();
+    try enc.array(5);
+    try enc.int(Code.pair);
+    try enc.int(1);
+    try enc.int(2);
+    try enc.string("future");
+    try enc.map(0);
+    var decoded = try decode(gpa, enc.bytes.items);
+    defer decoded.deinit(gpa);
+    try std.testing.expectEqual(@as(i64, 2), decoded.pair.second.int);
+}
+
+test "a repeated property keeps the last value" {
+    const gpa = std.testing.allocator;
+    var enc = msgpack.Encoder.init(gpa);
+    defer enc.deinit();
+    try enc.array(4);
+    try enc.int(Code.object);
+    try enc.string("Dynamic");
+    try enc.string("pkl:base");
+    try enc.array(2);
+    for ([_][]const u8{ "old", "new" }) |text| {
+        try enc.array(3);
+        try enc.int(Code.property);
+        try enc.string("x");
+        try enc.string(text);
+    }
+    var decoded = try decode(gpa, enc.bytes.items);
+    defer decoded.deinit(gpa);
+    try std.testing.expectEqualStrings("new", decoded.get("x").?.string);
+}
+
+test "invalid pkl-binary is rejected" {
+    const gpa = std.testing.allocator;
+    const cases = [_]struct { Error, []const u8 }{
+        .{ error.InvalidPkl, &.{0x80} }, // a bare map
+        .{ error.InvalidPkl, &.{0x90} }, // no type code
+        .{ error.InvalidPkl, &.{ 0x91, 0xa1, 'x' } }, // type code is a string
+        .{ error.UnknownType, &.{ 0x91, 0x7f } },
+        .{ error.FunctionValue, &.{ 0x91, 0x0e } },
+        .{ error.UnknownUnit, &.{ 0x93, 0x07, 1, 0xa1, 'y' } },
+        .{ error.UnknownUnit, &.{ 0x93, 0x08, 1, 0xa1, 'y' } },
+        .{ error.InvalidPkl, &.{ 0x92, 0x0f, 0xa1, 'x' } }, // bytes holding a string
+        .{ error.InvalidPkl, &.{ 0x91, 0x01 } }, // object without members
+        // Element index far past the member count must not allocate up to it.
+        .{ error.InvalidPkl, &.{ 0x94, 0x01, 0xa0, 0xa0, 0x91, 0x93, 0x12, 0xce, 0xff, 0xff, 0xff, 0xff, 0xc0 } },
+        .{ error.InvalidPkl, &.{ 0x94, 0x01, 0xa0, 0xa0, 0x91, 0x93, 0x12, 0xff, 0xc0 } }, // index -1
+    };
+    for (cases) |case| try std.testing.expectError(case[0], decode(gpa, case[1]));
 }

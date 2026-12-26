@@ -1,0 +1,56 @@
+---
+title: Options
+description: Every field of pkl.Options.
+icon: sliders-horizontal
+---
+
+All fields have a default, so `.{}` is valid.
+
+| Field | Default | What it does |
+| --- | --- | --- |
+| `allowed_modules` | see below | URI prefixes, as regular expressions, that modules may be loaded from |
+| `allowed_resources` | see below | The same for `read` |
+| `properties` | none | Values for `read("prop:name")` |
+| `env` | the environment of the process | Values for `read("env:NAME")`. An empty slice exposes nothing |
+| `module_paths` | none | Folders and archives searched by `modulepath:` |
+| `timeout_seconds` | no limit | Limit for one evaluation. [Hitting it closes the evaluator](/guide/errors#after-an-error) |
+| `root_dir` | none | Folder that `file:` modules and resources must stay in |
+| `cache_dir` | no cache | Folder for downloaded packages |
+| `module_readers` | none | [Readers](/guide/readers) for `import` |
+| `resource_readers` | none | Readers for `read` |
+| `external_module_readers` | none | [Programs](/guide/external-readers) that serve a scheme for `import` |
+| `external_resource_readers` | none | The same for `read` |
+| `http` | none | [Proxy, certificates and rewrites](#http) |
+| `logger` | silent | Receives `trace()` and warnings |
+| `trace_mode` | `compact` | `.pretty` prints the values of `trace()` over several lines |
+| `output_format` | `pcf` | Format of `evaluateOutputText`, such as `json`, `yaml` or `plist` |
+| `command` | `PKL_EXECUTABLE`, or `pkl` | The program to run |
+| `open_diagnostic` | none | List that receives the message when opening fails |
+| `debug` | `false` | Show the stderr of `pkl` |
+
+The default allowed modules are `pkl:`, `repl:`, `file:`, `modulepath:`, `https:`, `package:` and `projectpackage:`. The default allowed resources are `env:`, `prop:`, `file:`, `modulepath:`, `https:`, `package:`, `projectpackage:` and `pkl:`.
+
+## HTTP
+
+```zig
+.http = .{
+    .proxy = .{ .address = "http://proxy.example.com:5080", .no_proxy = &.{"localhost"} },
+    .rewrites = &.{.{ .name = "https://pkg.pkl-lang.org/", .value = "https://mirror.example.com/" }},
+    .ca_certificates = pem,
+},
+```
+
+A rewrite replaces the start of a URL. Both sides end with `/`. `ca_certificates` holds PEM text and replaces the certificates built into Pkl. Without `proxy`, Pkl uses the proxy of the operating system.
+
+## Evaluate modules you do not trust
+
+The defaults let a module read files, environment variables and the network. Narrow them:
+
+```zig
+var ev = try pkl.Evaluator.open(gpa, io, environ, .{
+    .allowed_modules = &.{ "pkl:", "repl:" },
+    .allowed_resources = &.{"prop:"},
+    .env = &.{},
+    .timeout_seconds = 5,
+});
+```

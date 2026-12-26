@@ -1,0 +1,75 @@
+---
+title: Generate types
+description: Write Zig structs from a Pkl schema with pkl-gen-zig.
+icon: wand
+---
+
+`pkl-gen-zig` reads the types of a module and writes one struct per class. `zig build` puts it in `zig-out/bin`.
+
+```bash
+pkl-gen-zig -o src/generated config.pkl
+```
+
+| Flag | What it does |
+| --- | --- |
+| `-o`, `--out-dir <dir>` | Folder for the files (default `.`). It is created if needed |
+| `--import-name <name>` | Name of the `@import` for this library (default `pkl`) |
+| `-h`, `--help` | Show the usage |
+
+`config.pkl` becomes `config.pkl.zig`, with a struct named after the file.
+
+<CodeGroup>
+```pkl config.pkl
+/// The service name.
+name: String
+level: "low"|"high" = "low"
+endpoints: Listing<Endpoint>
+
+class Endpoint {
+  path: String
+}
+```
+```zig config.pkl.zig
+pub const Config = struct {
+    pub const Level = enum { low, high };
+    /// The service name.
+    name: []u8,
+    level: Level,
+    endpoints: []Endpoint,
+
+    pub fn fromValue(gpa: std.mem.Allocator, decoded: pkl.Value) pkl.typed.Error!@This() { ... }
+    pub fn deinit(self: *@This(), gpa: std.mem.Allocator) void { ... }
+};
+
+pub const Endpoint = struct {
+    path: []u8,
+    ...
+};
+```
+</CodeGroup>
+
+Use the generated type:
+
+```zig
+var config = try Config.fromValue(gpa, decoded.value);
+defer config.deinit(gpa);
+```
+
+## How types are mapped
+
+| Pkl | Zig |
+| --- | --- |
+| A type alias | The type it stands for |
+| `Int` and its aliases, such as `UInt8` | `i64` |
+| A union of strings | An `enum`, or `[]u8` when a member cannot be an enum tag |
+| A class of the same module | Its struct, with inherited properties |
+| `hidden` and `local` properties | Left out, because Pkl does not export them |
+| A class of an imported module | Its struct, in the same file |
+| A class that holds itself, such as `next: Node?` | A pointer: `next: ?*Node` |
+| A mixed union, `Regex`, `Dynamic`, `Any`, `Number`, a class of the standard library | `pkl.Value` |
+
+When an enum would take the name of a class or property, it gets a number: `Modes2`. When a class has the name of the file, the struct of the module gets the suffix `Module`. When an imported class has the name of another struct, it gets the name of its module in front: `OtherDuration`.
+
+## From Zig code
+
+`pkl.generate` does the same and returns the file name and contents.

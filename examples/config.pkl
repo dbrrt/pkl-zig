@@ -1,0 +1,8 @@
+/// Settings of the web service.
+module config
+
+host: String = "localhost"
+port: Int(isBetween(1, 65535)) = 8080
+timeout: Duration = 30.s
+level: "debug"|"info"|"error" = "info"
+tags: Listing<String> = new { "web"; "public" }

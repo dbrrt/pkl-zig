@@ -1,0 +1,45 @@
+---
+title: Errors
+description: What each error means, and where its message is.
+icon: triangle-alert
+---
+
+| Error | Meaning |
+| --- | --- |
+| `error.Evaluation` | Pkl rejected the module: a syntax error, a failed constraint, a timeout |
+| `error.Binding` | The `pkl` process or the protocol failed, or the result has no data form, such as a function |
+| `error.Closed` | The evaluator is closed, or an earlier evaluation timed out |
+| `error.OutOfMemory` | An allocation failed |
+
+## Read the message
+
+`ev.diagnostic()` returns the message of the last error, with the source excerpt that `pkl` prints.
+
+```zig
+var decoded = ev.evaluateModule(source) catch |err| {
+    std.debug.print("{s}\n", .{ev.diagnostic()});
+    return err;
+};
+```
+
+When opening fails there is no evaluator to ask. Pass a list instead:
+
+```zig
+var message: std.ArrayList(u8) = .empty;
+defer message.deinit(gpa);
+
+var ev = pkl.Evaluator.open(gpa, io, environ, .{ .open_diagnostic = &message }) catch |err| {
+    std.debug.print("{s}\n", .{message.items});
+    return err;
+};
+```
+
+## After an error
+
+An evaluator stays usable after `error.Evaluation`, except after a timeout. `pkl` discards an evaluator that hits `timeout_seconds`, so later calls return `error.Closed`. Other evaluators of the same manager keep working.
+
+## See what pkl does
+
+`Options.debug`, or the `PKL_DEBUG` environment variable, shows the stderr of `pkl`.
+
+<Danger>With `PKL_DEBUG` set, `pkl` logs every message. That includes the environment variables passed to the evaluator, with any tokens in them. Set `Options.env` to a short list before you share such a log.</Danger>

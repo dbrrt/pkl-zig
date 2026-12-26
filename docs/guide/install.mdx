@@ -1,0 +1,39 @@
+---
+title: Install
+description: Add pkl-zig to a Zig project.
+icon: download
+---
+
+You need Zig 0.16.0 and the [`pkl` program](https://pkl-lang.org/main/current/pkl-cli/index.html#installation). The tests run against Pkl 0.31.1.
+
+<Steps>
+  <Step title="Fetch the package">
+    ```bash
+    zig fetch --save git+https://github.com/dbrrt/pkl-zig.git
+    ```
+  </Step>
+  <Step title="Import the module">
+    ```zig build.zig
+    const pkl_dep = b.dependency("pkl", .{
+        .target = target,
+        .optimize = optimize,
+    });
+    exe.root_module.addImport("pkl", pkl_dep.module("pkl"));
+    ```
+  </Step>
+  <Step title="Check the pkl program">
+    ```bash
+    pkl --version
+    ```
+  </Step>
+</Steps>
+
+## Where pkl is looked up
+
+The first of these that is set is used:
+
+1. `Options.command`
+2. The `PKL_EXECUTABLE` environment variable
+3. `pkl` on `PATH`
+
+The program is needed at run time too, on every machine that evaluates a module.

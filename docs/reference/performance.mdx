@@ -1,0 +1,36 @@
+---
+title: Performance
+description: pkl-zig next to the Pkl bindings of other languages.
+icon: gauge
+---
+
+Milliseconds are medians of five rounds with Pkl 0.31.1, on an Intel Core Ultra 7 165H running Linux with other programs open. Lower is better.
+
+| Binding | Start | Round trip | 10,000 objects | of which binding CPU |
+| --- | ---: | ---: | ---: | ---: |
+| **pkl-zig** | **7.2 ms** | **34 µs** | **71 ms** | **10 ms** |
+| pkl-typescript 0.0.17 | 7.5 ms | 55 µs | 73 ms | 18 ms |
+| pkl-go 0.15.0 | 8.7 ms | 46 µs | 91 ms | 46 ms |
+| rpkl 0.8.0 (Rust) | 6.2 ms | 37 µs | 124 ms | 63 ms |
+| pkl-swift 0.9.0 | 15.9 ms | 121 µs | 161 ms | 101 ms |
+| pkl-python 0.1.19 | 11.4 ms | 45 µs | 131 ms | 133 ms |
+
+- **Start** opens an evaluator, evaluates a small module and closes it.
+- **Round trip** evaluates the same small module again on an open evaluator.
+- **10,000 objects** evaluates a list of that length and decodes it into structs.
+- **Binding CPU** is the CPU time the binding used for that list, without the `pkl` program.
+
+## What the numbers say
+
+Most of the time for the large list is spent in the `pkl` program, and every binding waits for it. Choosing another binding does not make Pkl faster. What differs is the decoding, and there pkl-zig uses the least CPU time of the bindings measured.
+
+TypeScript and Python return untyped objects, so they skip a step. Python also waits for answers in a busy loop, which counts as CPU time.
+
+Run it yourself with [`bench/run.sh`](https://github.com/dbrrt/pkl-zig/blob/main/bench/README.md). Differences of a few milliseconds change from run to run.
+
+## Make your program faster
+
+- Open one evaluator and keep it. Starting `pkl` takes far longer than a request.
+- Evaluate files by URI. `pkl` keeps them, so a second evaluation is a round trip.
+- Use an expression to fetch only the part you need.
+- Build with `ReleaseFast` or `ReleaseSafe`. A debug build decodes much more slowly.

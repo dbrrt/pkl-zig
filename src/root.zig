@@ -10,6 +10,7 @@ pub const value = @import("value.zig");
 pub const typed = @import("typed.zig");
 pub const binary = @import("binary.zig");
 pub const evaluator = @import("evaluator.zig");
+pub const readers = @import("readers.zig");
 pub const codegen = @import("codegen.zig");
 
 pub const Value = value.Value;
@@ -33,6 +34,13 @@ pub const ModuleSource = evaluator.ModuleSource;
 pub const ModuleReader = evaluator.ModuleReader;
 pub const ResourceReader = evaluator.ResourceReader;
 pub const PathElement = evaluator.PathElement;
+pub const Readers = readers.Readers;
+pub const serveExternal = readers.serveExternal;
+pub const ExternalReader = evaluator.ExternalReader;
+pub const Http = evaluator.Http;
+pub const Proxy = evaluator.Proxy;
+pub const TraceMode = evaluator.TraceMode;
+pub const OutputFiles = evaluator.OutputFiles;
 pub const Property = evaluator.Property;
 pub const Error = evaluator.Error;
 
@@ -49,5 +57,9 @@ test {
     _ = @import("msgpack.zig");
     _ = @import("value.zig");
     _ = @import("binary.zig");
+    _ = @import("typed.zig");
+    _ = @import("readers.zig");
+    _ = @import("source.zig");
     _ = @import("tests.zig");
+    _ = @import("edge_tests.zig");
 }
