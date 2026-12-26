@@ -99,7 +99,7 @@ pkl-gen-zig -o src/generated config.pkl
 
 ## Docs
 
-The pages are in [`docs/`](docs/index.mdx), built with [OpenMint](https://github.com/dbrrt/openmint). To read them as a site:
+Read them at <https://dbrrt.github.io/pkl-zig/docs/>. The pages are in [`docs/`](docs/index.mdx), built with [OpenMint](https://github.com/dbrrt/openmint), and the home page is [`site/index.html`](site/index.html). A push to `main` publishes both. To preview the docs:
 
 ```bash
 omint dev docs

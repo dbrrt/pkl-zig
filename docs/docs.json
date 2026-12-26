@@ -8,9 +8,13 @@
     "primary": "#A35A08",
     "light": "#F7A41D"
   },
+  "favicon": "/favicon.svg",
   "icons": { "library": "lucide" },
   "navbar": {
-    "links": [{ "type": "github", "href": "https://github.com/dbrrt/pkl-zig" }]
+    "links": [
+      { "label": "Home", "href": "https://dbrrt.github.io/pkl-zig/" },
+      { "type": "github", "href": "https://github.com/dbrrt/pkl-zig" }
+    ]
   },
   "footer": {
     "socials": { "github": "https://github.com/dbrrt/pkl-zig" }

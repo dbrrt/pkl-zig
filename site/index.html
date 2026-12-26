@@ -1,0 +1,252 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>pkl-zig: Pkl configuration for Zig</title>
+<meta name="description" content="Evaluate Pkl modules from Zig and decode them into Zig types.">
+<meta property="og:title" content="pkl-zig">
+<meta property="og:description" content="Evaluate Pkl modules from Zig and decode them into Zig types.">
+<meta name="color-scheme" content="light dark">
+<link rel="icon" href="favicon.svg">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap">
+<style>
+/* Green is always Pkl and amber is always Zig. */
+:root {
+  --bg: #fff; --panel: #f6f7f4; --line: #dfe2da; --text: #1b1e18; --muted: #5a6054;
+  --pkl: #47691f; --zig: #a35a08; --bad: #b3261e; --mark: #fbe3e0;
+  --sans: Inter, system-ui, sans-serif; --mono: "JetBrains Mono", ui-monospace, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #0e0e10; --panel: #17181a; --line: #2d2f31; --text: #eceee9; --muted: #a2a79c;
+    --pkl: #a3cc78; --zig: #f7a41d; --bad: #ff9a90; --mark: #43201d;
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--text); font: 1rem/1.6 var(--sans); }
+.wrap { max-width: 70rem; margin: 0 auto; padding: 0 1.5rem; }
+a { color: inherit; text-decoration-color: var(--zig); text-underline-offset: .2em; }
+a:hover { color: var(--zig); }
+:focus-visible { outline: 2px solid var(--zig); outline-offset: 3px; }
+header .wrap { display: flex; align-items: center; gap: 1.5rem; padding-block: 1.25rem; }
+.name { display: flex; align-items: center; gap: .6rem; margin-right: auto; font-weight: 600; text-decoration: none; }
+.name img { width: 1.25rem; height: 1.25rem; }
+h1 { font-size: clamp(2.1rem, 5.4vw, 3.6rem); line-height: 1.08; letter-spacing: -.03em; margin: 0; max-width: 17ch; text-wrap: balance; }
+h2 { font-size: 1.6rem; line-height: 1.25; letter-spacing: -.015em; margin: 0 0 .75rem; text-wrap: balance; }
+h3 { font-size: 1rem; margin: 0 0 .25rem; }
+p { margin: 0; max-width: 62ch; }
+.muted { color: var(--muted); }
+.hero { padding-block: 3.5rem 2.5rem; }
+.hero p { margin: 1.25rem 0 1.75rem; font-size: 1.125rem; color: var(--muted); }
+.actions { display: flex; flex-wrap: wrap; align-items: center; gap: 1rem 1.5rem; }
+.button { background: var(--text); color: var(--bg); padding: .6rem 1.1rem; border-radius: .5rem; font-weight: 600; text-decoration: none; }
+.button:hover { background: var(--zig); color: var(--bg); }
+pre, code { font-family: var(--mono); font-variant-ligatures: none; }
+code { font-size: .9em; }
+pre { margin: 0; font-size: .8125rem; line-height: 1.7; overflow-x: auto; }
+pre code { font-size: inherit; }
+
+.demo { border: 1px solid var(--line); border-radius: .75rem; overflow: hidden; }
+.demo fieldset { border: 0; border-bottom: 1px solid var(--line); margin: 0; padding: .75rem 1.25rem; display: flex; flex-wrap: wrap; align-items: center; gap: .5rem 1.25rem; font-size: .875rem; }
+.demo legend { float: left; padding: 0; color: var(--muted); }
+.demo label { display: inline-flex; align-items: center; gap: .45rem; cursor: pointer; font-family: var(--mono); font-size: .8125rem; min-height: 1.75rem; }
+.demo input { accent-color: var(--zig); margin: 0; }
+.pair { display: grid; grid-template-columns: 1fr 1fr; }
+.pair > div { padding: 1rem 1.25rem 1.25rem; min-width: 0; }
+.pair > div + div { border-left: 1px solid var(--line); }
+.file { font: 500 .8125rem var(--mono); margin-bottom: .6rem; }
+.pkl { color: var(--pkl); } .zig { color: var(--zig); }
+.out { background: var(--panel); border-top: 1px solid var(--line); padding: 1rem 1.25rem 1.25rem; min-height: 19.2rem; }
+.out .file { color: var(--muted); }
+.out.failed pre { color: var(--bad); }
+mark { background: var(--mark); color: var(--bad); border-radius: .2rem; }
+
+section { padding-block: 4rem 0; }
+.steps { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.6fr); gap: 1.5rem 3rem; align-items: start; }
+.steps pre { background: var(--panel); border: 1px solid var(--line); border-radius: .5rem; padding: .9rem 1.1rem; }
+.steps pre + pre { margin-top: .75rem; }
+.list { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 3rem; margin-top: 1rem; }
+.list a { display: block; padding: 1.1rem 0; border-top: 1px solid var(--line); text-decoration: none; }
+.list span { color: var(--muted); display: block; }
+.scroll { overflow-x: auto; margin-top: 1.5rem; }
+table { border-collapse: collapse; width: 100%; min-width: 36rem; font-variant-numeric: tabular-nums; }
+th, td { text-align: right; padding: .6rem 0 .6rem 1.5rem; border-bottom: 1px solid var(--line); font-weight: 400; }
+th:first-child { text-align: left; padding-left: 0; }
+thead th { color: var(--muted); font-size: .875rem; }
+tbody tr:first-child > * { font-weight: 600; color: var(--zig); }
+.note { margin-top: 1rem; font-size: .9375rem; color: var(--muted); }
+footer { margin-top: 5rem; border-top: 1px solid var(--line); color: var(--muted); font-size: .9375rem; }
+footer .wrap { padding-block: 1.5rem; display: flex; flex-wrap: wrap; gap: .5rem 1.5rem; }
+@media (max-width: 48rem) {
+  .pair, .steps, .list { grid-template-columns: minmax(0, 1fr); }
+  .pair > div + div { border-left: 0; border-top: 1px solid var(--line); }
+  .hero { padding-top: 2rem; }
+}
+</style>
+</head>
+<body>
+<header><div class="wrap">
+  <a class="name" href="./"><img src="favicon.svg" alt="">pkl-zig</a>
+  <a href="docs/">Docs</a>
+  <a href="https://github.com/dbrrt/pkl-zig">GitHub</a>
+</div></header>
+
+<main class="wrap">
+  <div class="hero">
+    <h1>Write config in <span class="pkl">Pkl</span>, read it as <span class="zig">Zig</span> structs</h1>
+    <p>pkl-zig evaluates <a href="https://pkl-lang.org">Pkl</a> modules and decodes them into your own types. A bad value is rejected before your program uses it.</p>
+    <div class="actions">
+      <a class="button" href="docs/guide/install/">Install pkl-zig</a>
+      <a href="docs/">Read the docs</a>
+    </div>
+  </div>
+
+  <div class="demo">
+    <fieldset id="cases" hidden>
+      <legend>Change the config:</legend>
+      <label><input type="radio" name="case" value="ok">as written</label>
+      <label><input type="radio" name="case" value="port" checked>port = 70000</label>
+      <label><input type="radio" name="case" value="level">level = "warn"</label>
+    </fieldset>
+    <div class="pair">
+      <div>
+        <div class="file pkl">config.pkl</div>
+<pre tabindex="0" aria-label="config.pkl"><code>/// Settings of the web service.
+module config
+
+host: String = "localhost"
+port: Int(isBetween(1, 65535)) = <span id="port"><mark>70000</mark></span>
+timeout: Duration = 30.s
+level: "debug"|"info"|"error" = <span id="level">"info"</span>
+tags: Listing&lt;String> = new { "web"; "public" }</code></pre>
+      </div>
+      <div>
+        <div class="file zig">main.zig</div>
+<pre tabindex="0" aria-label="main.zig"><code>const Config = struct {
+    host: []const u8,
+    port: u16,
+    timeout: pkl.Duration,
+    level: enum { debug, info, @"error" },
+    tags: []const []const u8,
+};
+
+var config = try pkl.typed.decode(Config, gpa, decoded.value);</code></pre>
+      </div>
+    </div>
+    <div class="out failed" id="out" aria-live="polite">
+      <div class="file">Output</div>
+<pre tabindex="0" aria-label="Program output"><code id="text">–– Pkl Error ––
+Type constraint `isBetween(1, 65535)` violated.
+Value: 70000
+
+5 | port: Int(isBetween(1, 65535)) = 70000
+              ^^^^^^^^^^^^^^^^^^^
+at config#port (file:///…/examples/config.pkl)
+
+5 | port: Int(isBetween(1, 65535)) = 70000
+                                     ^^^^^
+at config#port (file:///…/examples/config.pkl)</code></pre>
+    </div>
+  </div>
+  <p class="note">Recorded output of <a href="https://github.com/dbrrt/pkl-zig/blob/main/examples/quickstart.zig">the quick start</a>, with the file path shortened.</p>
+
+  <section class="steps">
+    <div>
+      <h2>Add it to your project</h2>
+      <p class="muted">You need Zig 0.16.0 and the <a href="https://pkl-lang.org/main/current/pkl-cli/index.html#installation"><code>pkl</code> program</a>, also on the machines that run your program.</p>
+    </div>
+    <div>
+<pre tabindex="0"><code>zig fetch --save git+https://github.com/dbrrt/pkl-zig.git</code></pre>
+<pre tabindex="0"><code>// build.zig
+const pkl_dep = b.dependency("pkl", .{
+    .target = target,
+    .optimize = optimize,
+});
+exe.root_module.addImport("pkl", pkl_dep.module("pkl"));</code></pre>
+    </div>
+  </section>
+
+  <section>
+    <h2>What you can do with it</h2>
+    <div class="list">
+      <a href="docs/guide/evaluate/"><h3>Evaluate</h3><span>A module, one expression, or its output as text, bytes, JSON or several files.</span></a>
+      <a href="docs/guide/decode/"><h3>Decode</h3><span>Into structs, enums, optionals, slices, maps and pairs.</span></a>
+      <a href="docs/guide/generate/"><h3>Generate types</h3><span>Let <code>pkl-gen-zig</code> write the structs from your Pkl schema.</span></a>
+      <a href="docs/guide/readers/"><h3>Serve your own data</h3><span>Answer Pkl's <code>read</code> and <code>import</code> from Zig.</span></a>
+      <a href="docs/guide/projects/"><h3>Use a PklProject</h3><span>With its dependencies, evaluator settings, proxy and rewrites.</span></a>
+      <a href="docs/guide/errors/"><h3>Explain errors</h3><span>Get Pkl's full message, with the source excerpt.</span></a>
+    </div>
+  </section>
+
+  <section>
+    <h2>Least CPU time of the bindings measured</h2>
+    <p class="muted">Every binding waits for the same <code>pkl</code> program. The last column is the part the binding adds when it loads 10,000 objects.</p>
+    <div class="scroll" tabindex="0" role="region" aria-label="Benchmark results"><table>
+      <thead><tr><th scope="col">Binding</th><th scope="col">Start</th><th scope="col">Round trip</th><th scope="col">10,000 objects</th><th scope="col">Binding CPU</th></tr></thead>
+      <tbody>
+        <tr><th scope="row">pkl-zig</th><td>7.2 ms</td><td>34 µs</td><td>71 ms</td><td>10 ms</td></tr>
+        <tr><th scope="row">pkl-typescript 0.0.17</th><td>7.5 ms</td><td>55 µs</td><td>73 ms</td><td>18 ms</td></tr>
+        <tr><th scope="row">pkl-go 0.15.0</th><td>8.7 ms</td><td>46 µs</td><td>91 ms</td><td>46 ms</td></tr>
+        <tr><th scope="row">rpkl 0.8.0 (Rust)</th><td>6.2 ms</td><td>37 µs</td><td>124 ms</td><td>63 ms</td></tr>
+        <tr><th scope="row">pkl-swift 0.9.0</th><td>15.9 ms</td><td>121 µs</td><td>161 ms</td><td>101 ms</td></tr>
+        <tr><th scope="row">pkl-python 0.1.19</th><td>11.4 ms</td><td>45 µs</td><td>131 ms</td><td>133 ms</td></tr>
+      </tbody>
+    </table></div>
+    <p class="note">Medians of five rounds with Pkl 0.31.1 on an Intel Core Ultra 7 165H running Linux. Lower is better. TypeScript and Python return untyped objects. <a href="docs/reference/performance/">How it was measured</a></p>
+  </section>
+</main>
+
+<footer><div class="wrap">
+  <span>Docs built with <a href="https://github.com/dbrrt/openmint">OpenMint</a></span>
+  <span>Not affiliated with Apple or the Pkl project</span>
+</div></footer>
+
+<script>
+const at = "(file:///…/examples/config.pkl)";
+const cases = {
+  ok: { text: "localhost:8080 level=info timeout=30000ms tags=2" },
+  port: { id: "port", value: "70000", text: `–– Pkl Error ––
+Type constraint \`isBetween(1, 65535)\` violated.
+Value: 70000
+
+5 | port: Int(isBetween(1, 65535)) = 70000
+              ^^^^^^^^^^^^^^^^^^^
+at config#port ${at}
+
+5 | port: Int(isBetween(1, 65535)) = 70000
+                                     ^^^^^
+at config#port ${at}` },
+  level: { id: "level", value: '"warn"', text: `–– Pkl Error ––
+Expected value of type \`"debug"|"info"|"error"\`, but got \`"warn"\`.
+
+7 | level: "debug"|"info"|"error" = "warn"
+           ^^^^^^^^^^^^^^^^^^^^^^
+at config#level ${at}
+
+7 | level: "debug"|"info"|"error" = "warn"
+                                    ^^^^^^
+at config#level ${at}` },
+};
+const $ = (id) => document.getElementById(id);
+const original = { port: "8080", level: '"info"' };
+function show(name) {
+  const c = cases[name];
+  for (const id in original) {
+    if (c.id === id) {
+      const mark = document.createElement("mark");
+      mark.textContent = c.value;
+      $(id).replaceChildren(mark);
+    } else $(id).textContent = original[id];
+  }
+  $("text").textContent = c.text;
+  $("out").classList.toggle("failed", Boolean(c.id));
+}
+$("cases").hidden = false;
+$("cases").addEventListener("change", (e) => show(e.target.value));
+show(document.querySelector("#cases input:checked").value);
+</script>
+</body>
+</html>
