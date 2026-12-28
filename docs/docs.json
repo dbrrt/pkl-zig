@@ -1,5 +1,5 @@
 {
-  "$schema": "https://mintlify.com/docs.json",
+  "$schema": "https://dbrrt.github.io/openmint/docs.json",
   "name": "pkl-zig",
   "description": "Pkl configuration for Zig. Evaluate modules and decode them into Zig types.",
   "theme": "aspen",
